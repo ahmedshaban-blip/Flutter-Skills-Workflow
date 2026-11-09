@@ -1,0 +1,4 @@
+﻿interface:
+  display_name: "Flutter Page Reviewer"
+  short_description: "Review Flutter pages with actionable fixes"
+  default_prompt: "Review this Flutter page or widget and produce a prioritized report covering performance, architecture, and design/layout with concrete fixes."

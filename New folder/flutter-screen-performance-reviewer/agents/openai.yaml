@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Screen Performance Reviewer"
+  short_description: "Review Flutter screen scroll performance"
+  default_prompt: "Use $flutter-screen-performance-reviewer to analyze this Flutter screen for scroll jank and generate a structured performance report."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Testing"
+  short_description: "Screen-aware Flutter widget test generation"
+  default_prompt: "Use $flutter-testing to analyze a Flutter screen, detect models, create fixtures, and generate widget tests."

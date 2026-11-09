@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Existing Screen Redesign"
+  short_description: "Redesign Flutter screens with a dedicated widget folder"
+  default_prompt: "Use $flutter-existing-screen-redesign to redesign this Flutter screen while preserving its data flow, state management, and behavior, keeping the screen file as composition only and moving each UI widget into its own Dart file inside that screen's dedicated widgets folder."

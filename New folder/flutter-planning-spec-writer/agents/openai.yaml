@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Planning Spec Writer"
+  short_description: "Spec-first planning for Flutter features"
+  default_prompt: "Use $flutter-planning-spec-writer to clarify, write a spec, wait for approval, and produce a Flutter implementation plan without code."

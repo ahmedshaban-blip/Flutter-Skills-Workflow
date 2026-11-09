@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Screenshot to Code"
+  short_description: "Convert Flutter UI screenshots into per-screen widget folders"
+  default_prompt: "Use $flutter-screenshot-to-code to turn this Flutter UI screenshot into responsive Flutter code with a thin screen file and one Dart file per widget inside that screen's dedicated widgets folder."

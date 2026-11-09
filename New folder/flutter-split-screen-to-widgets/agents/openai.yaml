@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter split Screen to widgets"
+  short_description: "Help with Flutter screen builder tasks"
+  default_prompt: "Use $flutter-split-screen-to-widgets to refactor this Flutter screen using clean architecture and split it into widgets."

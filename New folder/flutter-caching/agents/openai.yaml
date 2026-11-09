@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Caching"
+  short_description: "Stale-while-revalidate Flutter caching"
+  default_prompt: "Use $flutter-caching to implement a Cubit-based stale-while-revalidate cache for a Flutter screen."

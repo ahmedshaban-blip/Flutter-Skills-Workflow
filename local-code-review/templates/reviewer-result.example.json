@@ -1,0 +1,9 @@
+{
+  "schema_version": 4,
+  "independent": true,
+  "summary": "No blocking findings in the reviewed local target.",
+  "reviewed_files": ["lib/example.dart"],
+  "findings": [],
+  "requirements": {},
+  "limitations": []
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "profile": "balanced",
+  "fail_on": ["critical", "major"],
+  "ignore": [
+    ".git/**",
+    "build/**",
+    ".dart_tool/**",
+    "node_modules/**",
+    "dist/**",
+    "coverage/**"
+  ],
+  "generated": [
+    "**/*.g.dart",
+    "**/*.freezed.dart",
+    "**/*.mocks.dart",
+    "**/*.gr.dart",
+    "**/*.gen.dart"
+  ],
+  "checks": "auto",
+  "reviewer": {
+    "require_independent": true
+  }
+}
