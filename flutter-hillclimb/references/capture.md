@@ -1,0 +1,86 @@
+# Capturing a Flutter screen
+
+Same content, same theme, same font scale, same device type in every round. Write down which one you used.
+
+## Decide the target
+
+| Situation | Use |
+| --- | --- |
+| App is running on an Android emulator or phone | `adb` screencap (below) |
+| iOS simulator | `xcrun simctl io booted screenshot` |
+| Need pixel-identical shots, no device at all | `flutter test` with `matchesGoldenFile` |
+| Want both phones side by side in one command | attach two devices and pass `--both` |
+
+`adb` and `simctl` capture the **whole screen**, so anything the OS draws (status bar, gesture bar, a debug banner) is in the image. That is usually fine — but keep it consistent, and remove the debug banner first:
+
+```dart
+MaterialApp(debugShowCheckedModeBanner: false, ...)
+```
+
+## Android: emulator or real phone
+
+```sh
+adb devices                       # confirm the target is listed as "device"
+adb -s emulator-5554 exec-out screencap -p > shot.png
+adb -s <serial> exec-out screencap -p > shot.png   # real phone, USB debugging on
+```
+
+Or let the script do light and dark, with a manifest:
+
+```sh
+python3 scripts/hillclimb.py shots "$run" 0            # picks the only attached device
+python3 scripts/hillclimb.py shots "$run" 0 --emu      # force the emulator
+python3 scripts/hillclimb.py shots "$run" 0 --device   # force the physical phone
+python3 scripts/hillclimb.py shots "$run" 0 --both     # one emulator + one phone attached
+```
+
+The script flips system dark mode with `adb shell cmd uimode night yes|no`. That only works if the app follows the platform brightness; if it has its own theme switch, set it inside the app instead and capture the two states by hand.
+
+## iOS simulator
+
+```sh
+xcrun simctl list devices booted
+xcrun simctl io booted screenshot shot.png
+xcrun simctl ui booted appearance dark     # or light
+```
+
+## Set the states you will screenshot
+
+Use a fixed launch for each state so every round matches. Three cheap options:
+
+1. `--dart-define` flags read at startup:
+   ```dart
+   const state = String.fromEnvironment('DEMO_STATE', defaultValue: 'normal');
+   ```
+   then `flutter run --dart-define=DEMO_STATE=empty`.
+2. A debug-only route guard that jumps straight to the screen.
+3. Golden tests with injected widgets — most reproducible, least effort to keep stable.
+
+Also pin what changes layout: font scale (`adb shell settings put system font_scale 1.0`, restore after), locale (`--dart-define` with `MaterialApp(locale: ...)`), and text length (a long-content fixture, not real user data).
+
+## Flutter without a device
+
+Widget tests can render and save PNGs, which makes the whole climb device-free:
+
+```dart
+testWidgets('settings/baseline', (tester) async {
+  tester.view.physicalSize = const Size(1080, 2400);
+  tester.view.devicePixelRatio = 3.0;
+  await tester.pumpWidget(const MyApp(theme: ThemeMode.light));
+  await tester.pumpAndSettle();
+  await expectLater(
+    find.byType(MaterialApp),
+    matchesGoldenFile('goldens/settings-light.png'),
+  );
+});
+```
+
+Update the golden with `flutter test --update-goldens`. Caveat: goldens capture widgets only — no status bar, no system dialogs, and they hide nothing but also show nothing about the real shell. Good for tight iteration, weaker evidence for the reviewer than a real device shot.
+
+## Before judging a round
+
+- Same device type as the kept round. Mixing emulator and phone changes density and aspect ratio, and the reviewer will score the frame instead of the design.
+- Same content: no lorem ipsum in one round and real names in the next.
+- No private data, no version numbers, no clock that gives away which is newer, no toasts or snackbars that will be gone by the next capture.
+- Inspect every image. A blank or half-rendered frame costs a reviewer pass and tells you nothing.
+- Shrink before uploading: `python3 scripts/hillclimb.py size <img> 1100`. Keep the originals in `shots/<label>/` untouched.
