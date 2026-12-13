@@ -42,16 +42,18 @@ writes the prompt, and prints the single command that comes next.
 Preferred: the `hc` wrapper in the skill folder, which knows the python path and the run dir.
 
 ```sh
-hc start                                   # capture + prompt + next command
-hc start --scroll [N]                      # also scroll down and capture N extra viewports (stops at end; saves scroll_state.json)
-hc start --resume --scroll [N]             # continue scrolling from the last saved position in shots/<label>/scroll_state.json
-hc start --screen "<screen>" --criteria "a,b,c"   # first time only
+hc preflight lib/features/<screen>/        # 0-token static Flutter UI check before capturing
+hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only
+hc start --scroll [N] [--stitch]           # exact 0px-overlap scroll + resized upload/ + auto-copy prompt
+hc start --resume --scroll [N]             # continue scrolling from last saved position
+hc start --fast                            # blind A/B compare only (saves 50% tokens on small tweaks)
+hc start --api gemini                      # optional automated vision API (uses GEMINI_API_KEY)
 hc start --label 0b                        # second pass, measures noise
-hc finish <round> <reply-file>             # advances by itself
-hc finish <round> --compare <reply-file>   # pass or revert
-hc next | hc status
-hc logs                                    # every round + open findings in one table
-hc html [round] [--embed] [--open]         # before/after page in the browser
+hc finish <round> --clip                   # read reply straight from clipboard (or pass <reply-file>)
+hc finish <round> --compare --clip [--fast]  # true blind A/B verdict -> pass or revert
+hc settle "<decision>"                     # record a settled design decision so reviewer stops flagging it
+hc next | hc status | hc logs
+hc html [round] [--embed] [--open]         # before / after / diff heatmap in the browser
 ```
 
 Use `hc logs` before reporting a round: it lists the score movement per round and every finding that is

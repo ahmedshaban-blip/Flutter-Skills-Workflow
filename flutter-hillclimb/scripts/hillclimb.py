@@ -2,49 +2,57 @@
 """hillclimb.py - score/compare/tally for a screenshot-judged UI climb. No delegate, no council.
 
 Subcommands
-  plan    <run-dir> [--screen NAME] [--criteria a,b,c] [--rounds 4]
-  shots   <run-dir> <label> [--both|--emu|--device]
-  size    <image> [max-side]                     downscale an image for upload
-  brief   <run-dir> <label> [--compare OLD]      write the exact prompt to paste in the chat
-  save    <run-dir> <label> [--compare]          paste reply on stdin -> tallied verdict
-  noise   <run-dir>                              spread of the two baseline passes
-  diff    <run-dir> <kept-round> <new-round> [--noise N]
-  status  <run-dir>
-  locate  <run-dir> ROUND                       print absolute paths to the images to upload
+  plan       <run-dir> [--screen NAME] [--criteria a,b,c] [--rounds 4] [--themes light,dark]
+  shots      <run-dir> <label> [--both|--emu|--device] [--scroll [N]] [--resume] [--stitch] [--themes ...]
+  size       <image> [max-side]                     downscale an image for upload
+  brief      <run-dir> <label> [--compare OLD] [--no-clip]
+  save       <run-dir> <label> [reply] [--compare OLD] [--clip]
+  noise      <run-dir>                              spread of the two baseline passes
+  diff       <run-dir> <kept-round> <new-round> [--noise N] [--fast]
+  start      <run-dir> [...]                        capture + resize + prompt + clipboard (or --api)
+  finish     <run-dir> <label> [reply] [--clip] [--compare [REPLY]] [--fast] [--api ...]
+  settle     <run-dir> [decision] [--list|--clear]  record settled design decisions
+  preflight  <dart-path> [--strict]                 0-token static Flutter UI check
+  logs       <run-dir> [--round N]
+  compare-html <run-dir> <label> [--kept N] [--embed] [--open]
+  status     <run-dir>
+  next       <run-dir>
+  locate     <run-dir> <label>
 
-Verdict files are human-readable JSON under <run-dir>/rounds/<label>/.
 Exit code 3 means "decision still pending": a reply was missing or refused.
 """
 import argparse
+import base64
 import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 PENDING = 3
-CLI = os.environ.get("HILLCLIMB_BIN", "hillclimb")  # how the user's next command is printed
+CLI = os.environ.get("HILLCLIMB_BIN", "hillclimb")
 
 
 def nxt(sub, root, rest=""):
     """A copy-pasteable next command. The `hc` wrapper already knows the run dir."""
     tail = "" if CLI == "hc" else f" {root}"
     return f"{CLI} {sub}{tail}" + (f" {rest}" if rest else "")
+
+
 PROFILES = {
-    "small": (360, 640, 1.0),    # Android small/normal phone, 1x
-    "normal": (411, 891, 2.625),  # Pixel-ish logical size
-    "large": (430, 932, 3.0),     # big phone
+    "small": (360, 640, 1.0),
+    "normal": (411, 891, 2.625),
+    "large": (430, 932, 3.0),
 }
-THEMES = ("light", "dark")
-DEVICES = {
-    "emulator": "emulator-5554",
-    "device": None,  # let adb pick the only attached device
-}
+DEFAULT_THEMES = ("light", "dark")
 
 
 def die(msg, code=2):
@@ -57,21 +65,6 @@ def now():
 
 
 UNSET = "UNSET"
-
-
-def config_for(root):
-    """Load config.json; files are created on demand by `plan`, so warn loudly when it is missing."""
-    cfg = load(os.path.join(root, "config.json"))
-    if cfg is None:
-        print(f"WARNING: {root}/config.json is missing - run `hillclimb plan {root} --screen ... "
-              f"--criteria ...` first. Falling back to unset values; the prompt will say \"{UNSET}\" "
-              f"where your answers belong.", file=sys.stderr)
-        return {"screen": UNSET, "criteria": [], "rounds": 4, "missing": True}
-    return cfg
-
-
-def rd(root, label):
-    return os.path.join(root, "rounds", label)
 
 
 def load(path, default=None):
@@ -88,11 +81,167 @@ def dump(path, value):
         fh.write("\n")
 
 
+def config_for(root):
+    cfg = load(os.path.join(root, "config.json"))
+    if cfg is None:
+        print(f"WARNING: {root}/config.json is missing - run `hillclimb plan {root} --screen ... "
+              f"--criteria ...` first. Falling back to unset values; the prompt will say \"{UNSET}\" "
+              f"where your answers belong.", file=sys.stderr)
+        return {"screen": UNSET, "criteria": [], "rounds": 4, "themes": list(DEFAULT_THEMES), "missing": True}
+    return cfg
+
+
+def rd(root, label):
+    return os.path.join(root, "rounds", label)
+
+
+def parse_themes(raw, cfg=None):
+    if raw:
+        items = [t.strip().lower() for t in raw.split(",") if t.strip()]
+        valid = [t for t in items if t in ("light", "dark")]
+        if not valid:
+            die(f"invalid --themes '{raw}'; use light, dark, or light,dark")
+        return valid
+    if cfg and cfg.get("themes"):
+        return list(cfg["themes"])
+    return list(DEFAULT_THEMES)
+
+
+def format_settled(cfg):
+    raw = cfg.get("settled")
+    if not raw:
+        return "(none yet)"
+    if isinstance(raw, list):
+        return "\n".join(f"- {item}" for item in raw) if raw else "(none yet)"
+    return str(raw)
+
+
+# ---------- cross-platform clipboard helpers ----------
+
+def _clip_copy(text):
+    try:
+        if sys.platform.startswith("win"):
+            p = subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                               input=text, text=True, capture_output=True)
+            if p.returncode == 0:
+                return True
+            p = subprocess.run(["clip"], input=text.encode("utf-16le"), capture_output=True)
+            return p.returncode == 0
+        if sys.platform == "darwin":
+            return subprocess.run(["pbcopy"], input=text, text=True, capture_output=True).returncode == 0
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            if shutil.which(cmd[0]):
+                return subprocess.run(cmd, input=text, text=True, capture_output=True).returncode == 0
+    except Exception:
+        return False
+    return False
+
+
+def _clip_paste():
+    try:
+        if sys.platform.startswith("win"):
+            p = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                               capture_output=True, text=True)
+            if p.returncode == 0:
+                return p.stdout
+        elif sys.platform == "darwin":
+            p = subprocess.run(["pbpaste"], capture_output=True, text=True)
+            if p.returncode == 0:
+                return p.stdout
+        else:
+            for cmd in (["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"]):
+                if shutil.which(cmd[0]):
+                    p = subprocess.run(cmd, capture_output=True, text=True)
+                    if p.returncode == 0:
+                        return p.stdout
+    except Exception:
+        pass
+    die("could not read clipboard. Save the reply to a file and pass its path instead.")
+
+
+# ---------- Pillow / image helpers ----------
+
+def _has_pillow():
+    try:
+        from PIL import Image, ImageChops  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _collect_images(base_dir):
+    found = []
+    if os.path.isdir(base_dir):
+        for dirpath, _, files in os.walk(base_dir):
+            for name in sorted(files):
+                if name.lower().endswith((".png", ".jpg", ".jpeg")):
+                    full = os.path.join(dirpath, name)
+                    rel = os.path.relpath(full, base_dir)
+                    found.append((rel, full))
+    found.sort(key=lambda x: x[0])
+    return found
+
+
+def _prepare_upload_dir(src_dir, dst_dir, max_side=1100):
+    """Create a flat upload folder with downscaled copies (<= max_side px) so originals stay untouched."""
+    if os.path.isdir(dst_dir):
+        shutil.rmtree(dst_dir)
+    os.makedirs(dst_dir, exist_ok=True)
+    imgs = _collect_images(src_dir)
+    out_paths = []
+    use_pil = _has_pillow()
+    for rel, full in imgs:
+        flat_name = rel.replace(os.sep, "_").replace("/", "_")
+        out_path = os.path.join(dst_dir, flat_name)
+        if use_pil:
+            from PIL import Image
+            im = Image.open(full)
+            w, h = im.size
+            scale = max_side / max(w, h)
+            if scale < 1.0:
+                im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+            im.save(out_path, optimize=True)
+        else:
+            shutil.copy2(full, out_path)
+        out_paths.append(out_path)
+    return out_paths
+
+
+def _make_diff_heatmap(old_path, new_path, out_path):
+    """Generate a visual pixel-diff heatmap highlighting changes in red."""
+    if not _has_pillow():
+        return False
+    try:
+        from PIL import Image, ImageChops
+        a = Image.open(old_path).convert("RGB")
+        b = Image.open(new_path).convert("RGB")
+        if a.size != b.size:
+            b = b.resize(a.size, Image.BILINEAR)
+        diff = ImageChops.difference(a, b)
+        gray_diff = diff.convert("L")
+        # Threshold > 12 to ignore minor anti-aliasing/compression noise
+        mask = gray_diff.point(lambda p: 210 if p > 12 else 0)
+        dimmed = a.convert("L").point(lambda p: int(p * 0.45)).convert("RGB")
+        red_overlay = Image.new("RGB", a.size, (255, 59, 48))
+        out = Image.composite(red_overlay, dimmed, mask)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        out.save(out_path, optimize=True)
+        return True
+    except Exception:
+        return False
+
+
+# ---------- plan & settle ----------
+
 def cmd_plan(args):
     root = args.run_dir
     cfg_path = os.path.join(root, "config.json")
+    themes = parse_themes(getattr(args, "themes", None))
     if os.path.exists(cfg_path):
         cfg = load(cfg_path)
+        if getattr(args, "themes", None):
+            cfg["themes"] = themes
+            dump(cfg_path, cfg)
         print(f"run already planned: {root}")
     else:
         criteria = [c.strip() for c in (args.criteria or "").split(",") if c.strip()]
@@ -100,6 +249,8 @@ def cmd_plan(args):
             "screen": args.screen or "main screen",
             "criteria": criteria,
             "rounds": args.rounds,
+            "themes": themes,
+            "settled": [],
             "created": now(),
             "reviewer": "external vision pass, fresh chat, one per round",
         }
@@ -107,9 +258,40 @@ def cmd_plan(args):
     os.makedirs(os.path.join(root, "shots"), exist_ok=True)
     print(f"screen   : {cfg['screen']}")
     print(f"criteria : {', '.join(cfg['criteria']) or '(not set yet)'}")
+    print(f"themes   : {', '.join(cfg.get('themes', DEFAULT_THEMES))}")
     print(f"budget   : {cfg['rounds']} rounds")
     print(f"shots go : {os.path.join(root, 'shots')}/<label>/<theme>/")
 
+
+def cmd_settle(args):
+    root = args.run_dir
+    cfg_path = os.path.join(root, "config.json")
+    cfg = load(cfg_path)
+    if not cfg:
+        die(f"no config.json in {root}; run start or plan first")
+    existing = cfg.get("settled") or []
+    if isinstance(existing, str):
+        existing = [ln.lstrip("- ").strip() for ln in existing.splitlines() if ln.strip()]
+
+    if args.clear:
+        cfg["settled"] = []
+        dump(cfg_path, cfg)
+        print("cleared all settled decisions")
+        return
+    if args.decision:
+        existing.append(args.decision.strip())
+        cfg["settled"] = existing
+        dump(cfg_path, cfg)
+        print(f"settled #{len(existing)}: {args.decision.strip()}")
+        return
+    if not existing:
+        print("(no settled decisions yet)")
+    else:
+        for idx, item in enumerate(existing, 1):
+            print(f"  {idx}. {item}")
+
+
+# ---------- ADB & pixel-exact scroll alignment ----------
 
 def adb(args_list, device=None):
     cmd = ["adb"] + (["-s", device] if device else []) + args_list
@@ -150,7 +332,6 @@ def _adb_devices():
 
 
 def _content_fingerprint(png_bytes):
-    """Hash the scrollable content region (excluding status/nav bars) so clock ticks don't defeat end-of-page detection."""
     try:
         from PIL import Image
         im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
@@ -161,6 +342,423 @@ def _content_fingerprint(png_bytes):
         return hashlib.sha256(png_bytes).hexdigest()
 
 
+def _to_gray_strip(im, width=64, scale_y=1):
+    from PIL import Image
+    h = max(1, im.size[1] // scale_y)
+    return im.convert("L").resize((width, h), Image.BILINEAR)
+
+
+def _detect_static_chrome(prev_im, curr_im):
+    from PIL import ImageChops
+    h = prev_im.size[1]
+    ga = _to_gray_strip(prev_im, width=64, scale_y=1)
+    gb = _to_gray_strip(curr_im, width=64, scale_y=1)
+    diff = ImageChops.difference(ga, gb).tobytes()
+    stride = 64
+
+    min_top, max_top = int(h * 0.04), int(h * 0.30)
+    header_h = min_top
+    for y in range(min_top, max_top):
+        row = diff[y * stride:(y + 1) * stride]
+        if (sum(row) / stride) > 3.0:
+            header_h = y
+            break
+
+    min_bot, max_bot = int(h * 0.70), int(h * 0.96)
+    footer_y = max_bot
+    for y in range(max_bot - 1, min_bot - 1, -1):
+        row = diff[y * stride:(y + 1) * stride]
+        if (sum(row) / stride) > 3.0:
+            footer_y = y + 1
+            break
+
+    if footer_y - header_h < int(h * 0.35):
+        return int(h * 0.10), int(h * 0.90)
+    return header_h, footer_y
+
+
+def _pick_textured_band(gray_im, top_y, bot_y, band_h):
+    w, h = gray_im.size
+    data = gray_im.tobytes()
+    max_start = max(top_y, min(bot_y - band_h, top_y + (bot_y - top_y) // 2))
+    best_y, best_score = top_y, -1
+    step = max(2, band_h // 8)
+    for y0 in range(top_y, max_start + 1, step):
+        score = 0
+        for y in range(y0, min(y0 + band_h, h - 1), 2):
+            r0 = data[y * w:(y + 1) * w]
+            r1 = data[(y + 1) * w:(y + 2) * w]
+            score += sum(abs(a - b) for a, b in zip(r0, r1))
+            score += sum(abs(r0[i] - r0[i + 1]) for i in range(0, w - 1, 2))
+        if score > best_score:
+            best_score, best_y = score, y0
+    return best_y
+
+
+def _find_scroll_shift(prev_im, curr_im, header_h, footer_y):
+    from PIL import ImageChops
+    vp_h = footer_y - header_h
+    if vp_h < 80:
+        return None, 999.0
+
+    ga_full = _to_gray_strip(prev_im, width=64, scale_y=1)
+    gb_full = _to_gray_strip(curr_im, width=64, scale_y=1)
+    vp_diff = ImageChops.difference(
+        ga_full.crop((0, header_h, 64, footer_y)),
+        gb_full.crop((0, header_h, 64, footer_y)),
+    ).tobytes()
+    if (sum(vp_diff) / max(1, len(vp_diff))) < 1.2:
+        return 0, 0.0
+
+    scale = 4
+    ga_c = _to_gray_strip(prev_im, width=48, scale_y=scale)
+    gb_c = _to_gray_strip(curr_im, width=48, scale_y=scale)
+    hc_top, hc_bot = header_h // scale, footer_y // scale
+    vpc_h = hc_bot - hc_top
+    band_c = max(16, min(48, vpc_h // 4))
+    band_y_c = _pick_textured_band(gb_c, hc_top, hc_bot, band_c)
+    tmpl_c = gb_c.crop((0, band_y_c, 48, band_y_c + band_c))
+
+    max_shift_c = hc_bot - (band_y_c + band_c)
+    if max_shift_c <= 2:
+        return None, 999.0
+
+    candidates = []
+    for sc in range(2, max_shift_c + 1):
+        patch = ga_c.crop((0, band_y_c + sc, 48, band_y_c + sc + band_c))
+        d = ImageChops.difference(tmpl_c, patch).tobytes()
+        candidates.append((sum(d) / len(d), sc * scale))
+    candidates.sort(key=lambda x: x[0])
+
+    band_h = max(64, min(180, vp_h // 4))
+    band_y = max(header_h, min(footer_y - band_h - 8, band_y_c * scale))
+    tmpl_f = gb_full.crop((0, band_y, 64, band_y + band_h))
+    max_shift = footer_y - (band_y + band_h)
+
+    tested, best_shift, best_mae = set(), None, 999.0
+    for _, approx in candidates[:3]:
+        for s in range(max(8, approx - scale * 2), min(max_shift, approx + scale * 2) + 1):
+            if s in tested:
+                continue
+            tested.add(s)
+            patch = ga_full.crop((0, band_y + s, 64, band_y + s + band_h))
+            d = ImageChops.difference(tmpl_f, patch).tobytes()
+            mae = sum(d) / len(d)
+            if mae < best_mae:
+                best_mae, best_shift = mae, s
+
+    if best_shift is None:
+        return None, 999.0
+
+    overlap = vp_h - best_shift
+    if overlap >= 40:
+        ov_a = ga_full.crop((0, header_h + best_shift, 64, footer_y))
+        ov_b = gb_full.crop((0, header_h, 64, header_h + overlap))
+        d = ImageChops.difference(ov_a, ov_b).tobytes()
+        full_mae = sum(d) / len(d)
+    else:
+        full_mae = best_mae
+
+    if full_mae > 14.0:
+        return None, full_mae
+    return best_shift, full_mae
+
+
+def _compose_page(header_im, body_im, footer_im):
+    from PIL import Image
+    w = body_im.size[0]
+    hh = header_im.size[1] if header_im else 0
+    bh = body_im.size[1]
+    fh = footer_im.size[1] if footer_im else 0
+    canvas = Image.new("RGB", (w, hh + bh + fh))
+    y = 0
+    if header_im and hh > 0:
+        canvas.paste(header_im, (0, y))
+        y += hh
+    canvas.paste(body_im, (0, y))
+    y += bh
+    if footer_im and fh > 0:
+        canvas.paste(footer_im, (0, y))
+    return canvas
+
+
+def _vstack(strips):
+    from PIL import Image
+    w = strips[0].size[0]
+    out = Image.new("RGB", (w, sum(im.size[1] for im in strips)))
+    y = 0
+    for im in strips:
+        out.paste(im, (0, y))
+        y += im.size[1]
+    return out
+
+
+def _slow_drag_down(cx, y_bot, y_top, dur_ms, target):
+    adb(["shell", "input", "swipe", str(cx), str(y_bot), str(cx), str(y_top), str(dur_ms)], target)
+    time.sleep(0.65)
+
+
+def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, resume, want_stitch,
+                        use_exact, out_dir, scroll_state, state_path, taken, stitched_files):
+    w, h = _adb_size(target) if (scroll_steps > 0 or resume) else (1080, 2400)
+    cx, y_bot, y_top, dur = w // 2, int(h * 0.78), int(h * 0.20), 1250
+    cache_dir = os.path.join(root, ".scroll_cache", label, dev_prefix or "default")
+
+    for theme in themes:
+        state_key = f"{dev_prefix}/{theme}" if dev_prefix else theme
+        theme_dir = os.path.join(out_dir, dev_prefix, theme) if dev_prefix else os.path.join(out_dir, theme)
+        os.makedirs(theme_dir, exist_ok=True)
+        adb(["shell", "cmd", "uimode", "night", "yes" if theme == "dark" else "no"], target)
+        time.sleep(1.2)
+
+        prev_theme = scroll_state.get(state_key, {}) if resume else {}
+        if resume and prev_theme.get("reached_end"):
+            print(f"{state_key}: already reached end of page at step {prev_theme.get('last_step', 0)}, skipping")
+            continue
+
+        if not use_exact:
+            if resume and prev_theme:
+                sw = prev_theme.get("swipe", {})
+                t_cx, t_y_bot, t_y_top, t_dur = sw.get("cx", cx), sw.get("y_bot", y_bot), sw.get("y_top", y_top), sw.get("duration_ms", dur)
+                start_step = int(prev_theme.get("last_step", 0))
+                prior_swipes = int(prev_theme.get("swipes_done", start_step))
+                last_fp = prev_theme.get("last_fingerprint", "")
+                last_image = prev_theme.get("last_image", os.path.join(state_key, "screen.png"))
+                cur_bytes = _adb_screencap(target)
+                cur_fp = _content_fingerprint(cur_bytes)
+                replayed = 0
+                if cur_fp != last_fp and prior_swipes > 0:
+                    print(f"{state_key}: restoring scroll position ({prior_swipes} swipes)...")
+                    for _ in range(prior_swipes):
+                        _slow_drag_down(t_cx, t_y_bot, t_y_top, t_dur, target)
+                        replayed += 1
+                    cur_bytes = _adb_screencap(target)
+                    cur_fp = _content_fingerprint(cur_bytes)
+                prev_fp, swipes_done, swipes_to_unwind = cur_fp, prior_swipes, replayed
+            else:
+                t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
+                start_step = 0
+                prev_bytes = _adb_screencap(target)
+                prev_fp = _content_fingerprint(prev_bytes)
+                path = os.path.join(theme_dir, "screen.png")
+                with open(path, "wb") as fh:
+                    fh.write(prev_bytes)
+                taken.append((path, theme, "default", target))
+                last_image = os.path.relpath(path, out_dir)
+                print(f"captured {path}")
+                swipes_done = swipes_to_unwind = 0
+
+            reached_end, last_step = False, start_step
+            for i in range(1, scroll_steps + 1):
+                step = start_step + i
+                _slow_drag_down(t_cx, t_y_bot, t_y_top, t_dur, target)
+                cur_bytes = _adb_screencap(target)
+                cur_fp = _content_fingerprint(cur_bytes)
+                if cur_fp == prev_fp:
+                    reached_end = True
+                    print(f"{state_key} scroll {step}: reached end of page, stopping early")
+                    break
+                swipes_done += 1
+                swipes_to_unwind += 1
+                last_step = step
+                spath = os.path.join(theme_dir, f"screen-scroll-{step}.png")
+                with open(spath, "wb") as fh:
+                    fh.write(cur_bytes)
+                taken.append((spath, theme, f"scroll-{step}", target))
+                last_image = os.path.relpath(spath, out_dir)
+                print(f"captured {spath}")
+                prev_fp = cur_fp
+
+            scroll_state[state_key] = {
+                "mode": "approximate", "device": target, "screen_size": [w, h],
+                "swipe": {"cx": t_cx, "y_bot": t_y_bot, "y_top": t_y_top, "duration_ms": t_dur},
+                "last_step": last_step, "swipes_done": swipes_done,
+                "offset_px": swipes_done * max(0, t_y_bot - t_y_top),
+                "reached_end": reached_end, "last_image": last_image,
+                "last_fingerprint": prev_fp, "updated": now(),
+            }
+            dump(state_path, scroll_state)
+            for _ in range(swipes_to_unwind):
+                adb(["shell", "input", "swipe", str(t_cx), str(t_y_top), str(t_cx), str(t_y_bot), "400"], target)
+                time.sleep(0.45)
+            continue
+
+        # Exact pixel-aligned non-overlapping capture (Pillow)
+        from PIL import Image
+        os.makedirs(cache_dir, exist_ok=True)
+        tail_cache = os.path.join(cache_dir, f"{theme}-tail.png")
+        full_cache = os.path.join(cache_dir, f"{theme}-body.png")
+
+        if resume and prev_theme:
+            sw = prev_theme.get("swipe", {})
+            t_cx, t_y_bot, t_y_top, t_dur = sw.get("cx", cx), sw.get("y_bot", y_bot), sw.get("y_top", y_top), sw.get("duration_ms", dur)
+            start_step = int(prev_theme.get("last_step", 0))
+            prior_swipes = int(prev_theme.get("swipes_done", 0))
+            last_fp = prev_theme.get("last_fingerprint", "")
+            last_image = prev_theme.get("last_image", os.path.join(state_key, "screen.png"))
+            header_h, footer_y = prev_theme.get("header_h"), prev_theme.get("footer_y")
+            total_content_px = int(prev_theme.get("total_content_px", 0))
+
+            cur_bytes = _adb_screencap(target)
+            cur_fp = _content_fingerprint(cur_bytes)
+            replayed = 0
+            if cur_fp != last_fp and prior_swipes > 0:
+                print(f"{state_key}: restoring scroll position ({prior_swipes} swipes)...")
+                for _ in range(prior_swipes):
+                    _slow_drag_down(t_cx, t_y_bot, t_y_top, t_dur, target)
+                    replayed += 1
+                cur_bytes = _adb_screencap(target)
+                cur_fp = _content_fingerprint(cur_bytes)
+            prev_im = Image.open(io.BytesIO(cur_bytes)).convert("RGB")
+            prev_fp, swipes_done, swipes_to_unwind = cur_fp, prior_swipes, replayed
+            pending_strips = [Image.open(tail_cache).convert("RGB")] if os.path.exists(tail_cache) else []
+            stitched_strips = [Image.open(full_cache).convert("RGB")] if (want_stitch and os.path.exists(full_cache)) else []
+        else:
+            t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
+            start_step = 0
+            first_bytes = _adb_screencap(target)
+            prev_fp = _content_fingerprint(first_bytes)
+            prev_im = Image.open(io.BytesIO(first_bytes)).convert("RGB")
+            path = os.path.join(theme_dir, "screen.png")
+            with open(path, "wb") as fh:
+                fh.write(first_bytes)
+            taken.append((path, theme, "default", target))
+            last_image = os.path.relpath(path, out_dir)
+            print(f"captured {path}")
+            swipes_done = swipes_to_unwind = total_content_px = 0
+            header_h = footer_y = None
+            pending_strips, stitched_strips = [], []
+
+        im_w, im_h = prev_im.size
+        first_im = prev_im
+        header_im = footer_im = None
+        reached_end, last_step, pages_emitted, raw_swipes = False, start_step, 0, 0
+        max_raw_swipes = max(scroll_steps * 3 + 2, 4) if scroll_steps > 0 else 0
+        new_body_buffer = _vstack(pending_strips) if pending_strips else None
+
+        while pages_emitted < scroll_steps and raw_swipes < max_raw_swipes:
+            _slow_drag_down(t_cx, t_y_bot, t_y_top, t_dur, target)
+            raw_swipes += 1
+            cur_bytes = _adb_screencap(target)
+            cur_fp = _content_fingerprint(cur_bytes)
+            if cur_fp == prev_fp:
+                reached_end = True
+                print(f"{state_key}: reached end of page after {swipes_done} swipe(s)")
+                break
+
+            curr_im = Image.open(io.BytesIO(cur_bytes)).convert("RGB")
+            det_h, det_f = _detect_static_chrome(prev_im, curr_im)
+            if header_h is None:
+                header_h, footer_y = det_h, det_f
+                if not resume:
+                    total_content_px = footer_y - header_h
+                    if want_stitch:
+                        stitched_strips.append(first_im.crop((0, header_h, im_w, footer_y)))
+            else:
+                header_h = min(header_h, det_h)
+                footer_y = max(footer_y, det_f)
+
+            vp_h = footer_y - header_h
+            shift_px, mae = _find_scroll_shift(prev_im, curr_im, header_h, footer_y)
+            if shift_px == 0:
+                reached_end = True
+                print(f"{state_key}: reached end of page (0px movement)")
+                break
+
+            swipes_done += 1
+            swipes_to_unwind += 1
+
+            if shift_px is None:
+                print(f"{state_key}: overlap match uncertain (mae={mae:.1f}); saving raw fallback", file=sys.stderr)
+                last_step += 1
+                pages_emitted += 1
+                spath = os.path.join(theme_dir, f"screen-scroll-{last_step}.png")
+                with open(spath, "wb") as fh:
+                    fh.write(cur_bytes)
+                taken.append((spath, theme, f"scroll-{last_step}", target))
+                last_image = os.path.relpath(spath, out_dir)
+                print(f"captured {spath} (fallback)")
+                if want_stitch:
+                    stitched_strips.append(curr_im.crop((0, header_h, im_w, footer_y)))
+                total_content_px += vp_h
+                prev_im, prev_fp = curr_im, cur_fp
+                continue
+
+            new_strip = curr_im.crop((0, footer_y - shift_px, im_w, footer_y))
+            total_content_px += shift_px
+            if want_stitch:
+                stitched_strips.append(new_strip)
+            new_body_buffer = new_strip if new_body_buffer is None else _vstack([new_body_buffer, new_strip])
+            header_im = curr_im.crop((0, 0, im_w, header_h)) if header_h > 0 else None
+            footer_im = curr_im.crop((0, footer_y, im_w, im_h)) if footer_y < im_h else None
+
+            while new_body_buffer is not None and new_body_buffer.size[1] >= vp_h and pages_emitted < scroll_steps:
+                page_body = new_body_buffer.crop((0, 0, im_w, vp_h))
+                rem_h = new_body_buffer.size[1] - vp_h
+                new_body_buffer = new_body_buffer.crop((0, vp_h, im_w, new_body_buffer.size[1])) if rem_h > 0 else None
+                last_step += 1
+                pages_emitted += 1
+                spath = os.path.join(theme_dir, f"screen-scroll-{last_step}.png")
+                _compose_page(header_im, page_body, footer_im).save(spath, optimize=True)
+                taken.append((spath, theme, f"scroll-{last_step}", target))
+                last_image = os.path.relpath(spath, out_dir)
+                print(f"captured {spath} (exact, 0px overlap, shift={shift_px}px)")
+
+            prev_im, prev_fp = curr_im, cur_fp
+
+        if reached_end and new_body_buffer is not None and new_body_buffer.size[1] >= 24 and pages_emitted < scroll_steps:
+            if header_h is None:
+                header_h, footer_y = int(im_h * 0.10), int(im_h * 0.90)
+            header_im = header_im or (prev_im.crop((0, 0, im_w, header_h)) if header_h > 0 else None)
+            footer_im = footer_im or (prev_im.crop((0, footer_y, im_w, im_h)) if footer_y < im_h else None)
+            last_step += 1
+            pages_emitted += 1
+            spath = os.path.join(theme_dir, f"screen-scroll-{last_step}.png")
+            _compose_page(header_im, new_body_buffer, footer_im).save(spath, optimize=True)
+            taken.append((spath, theme, f"scroll-{last_step}", target))
+            last_image = os.path.relpath(spath, out_dir)
+            print(f"captured {spath} (exact final tail, {new_body_buffer.size[1]}px new content)")
+            new_body_buffer = None
+
+        if new_body_buffer is not None and not reached_end:
+            new_body_buffer.save(tail_cache)
+        elif os.path.exists(tail_cache):
+            os.remove(tail_cache)
+
+        if want_stitch:
+            stitched_dir = os.path.join(root, "stitched", label)
+            os.makedirs(stitched_dir, exist_ok=True)
+            prefix = f"{dev_prefix}-" if dev_prefix else ""
+            stitched_path = os.path.join(stitched_dir, f"{prefix}{theme}.png")
+            if stitched_strips:
+                full_body = _vstack(stitched_strips)
+                full_body.save(full_cache)
+                h_im = header_im or (prev_im.crop((0, 0, im_w, header_h)) if header_h else None)
+                f_im = footer_im or (prev_im.crop((0, footer_y, im_w, im_h)) if (footer_y and footer_y < im_h) else None)
+                _compose_page(h_im, full_body, f_im).save(stitched_path, optimize=True)
+            else:
+                prev_im.save(stitched_path, optimize=True)
+            stitched_files.append(stitched_path)
+            print(f"stitched {stitched_path} (local inspection only, excluded from reviewer)")
+
+        scroll_state[state_key] = {
+            "mode": "exact-pixel", "device": target, "screen_size": [im_w, im_h],
+            "swipe": {"cx": t_cx, "y_bot": t_y_bot, "y_top": t_y_top, "duration_ms": t_dur},
+            "header_h": header_h, "footer_y": footer_y, "last_step": last_step,
+            "swipes_done": swipes_done, "total_content_px": total_content_px,
+            "offset_px": max(0, total_content_px - ((footer_y - header_h) if (header_h is not None and footer_y is not None) else 0)),
+            "reached_end": reached_end, "last_image": last_image,
+            "last_fingerprint": prev_fp, "updated": now(),
+        }
+        dump(state_path, scroll_state)
+
+        for _ in range(swipes_to_unwind):
+            adb(["shell", "input", "swipe", str(t_cx), str(t_y_top), str(t_cx), str(t_y_bot), "400"], target)
+            time.sleep(0.45)
+
+    adb(["shell", "cmd", "uimode", "night", "no"], target)
+
+
 def cmd_shots(args):
     root, label = args.run_dir, args.label
     if not shutil.which("adb"):
@@ -168,26 +766,33 @@ def cmd_shots(args):
     devices = _adb_devices()
     if not devices:
         die("no device/emulator authorised. Run `adb devices` and accept the prompt on the phone.")
-    target = None
+
     if args.both:
         if len(devices) < 2:
             die(f"--both needs two devices, found: {devices or 'none'}")
-        target = None
+        targets = devices[:2]
     elif args.emu:
-        target = next((d for d in devices if d.startswith("emulator-")), None)
-        if not target:
+        t = next((d for d in devices if d.startswith("emulator-")), None)
+        if not t:
             die("no emulator attached")
+        targets = [t]
     elif args.device:
-        target = next((d for d in devices if not d.startswith("emulator-")), None)
-        if not target:
+        t = next((d for d in devices if not d.startswith("emulator-")), None)
+        if not t:
             die("no physical device attached")
+        targets = [t]
     else:
-        target = None if len(devices) > 1 else devices[0]
+        if len(devices) > 1:
+            die(f"multiple devices attached ({', '.join(devices)}); pass --emu, --device, or --both")
+        targets = [devices[0]]
 
+    cfg = config_for(root) if os.path.exists(os.path.join(root, "config.json")) else {}
+    themes = parse_themes(getattr(args, "themes", None), cfg)
     out_dir = os.path.join(root, "shots", label)
     os.makedirs(out_dir, exist_ok=True)
     scroll_steps = getattr(args, "scroll", 0) or 0
     resume = bool(getattr(args, "resume", False))
+    want_stitch = bool(getattr(args, "stitch", False))
     state_path = os.path.join(out_dir, "scroll_state.json")
     scroll_state = load(state_path, {}) if resume else {}
     if resume and not scroll_state:
@@ -195,111 +800,39 @@ def cmd_shots(args):
     if resume and scroll_steps <= 0:
         scroll_steps = 1
 
+    use_exact = (scroll_steps > 0 or resume or want_stitch) and _has_pillow()
+    if (scroll_steps > 0 or resume or want_stitch) and not use_exact:
+        print("WARNING: Pillow not installed; using approximate scroll. Run `pip install Pillow` for exact pages.", file=sys.stderr)
+
     manifest_path = os.path.join(out_dir, "manifest.json")
     existing_manifest = load(manifest_path, {}) if resume else {}
-    taken = [(os.path.join(out_dir, img["file"]), img["state"]) for img in existing_manifest.get("images", [])]
+    taken = [(os.path.join(out_dir, img["file"]), img.get("theme", ""), img.get("state", ""), img.get("device", ""))
+             for img in existing_manifest.get("images", [])]
+    stitched_files = []
 
-    w, h = _adb_size(target) if (scroll_steps > 0 or resume) else (1080, 2400)
-    cx, y_bot, y_top, dur = w // 2, int(h * 0.75), int(h * 0.25), 350
-    for theme in THEMES:
-        theme_dir = os.path.join(out_dir, theme)
-        os.makedirs(theme_dir, exist_ok=True)
-        # Best effort: system dark mode. Flutter apps that read MediaQuery respect it.
-        adb(["shell", "cmd", "uimode", "night", "yes" if theme == "dark" else "no"], target)
-        time.sleep(1.2)
+    for dev in targets:
+        dev_prefix = ("emu" if dev.startswith("emulator-") else "device") if len(targets) > 1 else ""
+        if len(targets) > 1 and dev_prefix == "emu" and sum(1 for d in targets if d.startswith("emulator-")) > 1:
+            dev_prefix = dev.replace(":", "_")
+        elif len(targets) > 1 and dev_prefix == "device" and sum(1 for d in targets if not d.startswith("emulator-")) > 1:
+            dev_prefix = dev.replace(":", "_")
+        _capture_for_device(
+            root, label, dev, dev_prefix, themes, scroll_steps, resume, want_stitch,
+            use_exact, out_dir, scroll_state, state_path, taken, stitched_files,
+        )
 
-        prev_theme = scroll_state.get(theme, {}) if resume else {}
-        if resume and prev_theme.get("reached_end"):
-            print(f"{theme}: already reached end of page at step {prev_theme.get('last_step', 0)}, skipping")
-            continue
-
-        if resume and prev_theme:
-            sw = prev_theme.get("swipe", {})
-            t_cx = sw.get("cx", cx)
-            t_y_bot = sw.get("y_bot", y_bot)
-            t_y_top = sw.get("y_top", y_top)
-            t_dur = sw.get("duration_ms", dur)
-            start_step = int(prev_theme.get("last_step", 0))
-            prior_swipes = int(prev_theme.get("swipes_done", start_step))
-            last_fp = prev_theme.get("last_fingerprint", "")
-            last_image = prev_theme.get("last_image", os.path.join(theme, "screen.png"))
-            cur_bytes = _adb_screencap(target)
-            cur_fp = _content_fingerprint(cur_bytes)
-            replayed = 0
-            if cur_fp != last_fp and prior_swipes > 0:
-                print(f"{theme}: restoring scroll position ({prior_swipes} swipes to step {start_step})...")
-                for _ in range(prior_swipes):
-                    adb(["shell", "input", "swipe", str(t_cx), str(t_y_bot), str(t_cx), str(t_y_top), str(t_dur)], target)
-                    replayed += 1
-                    time.sleep(0.5)
-                cur_bytes = _adb_screencap(target)
-                cur_fp = _content_fingerprint(cur_bytes)
-            prev_fp = cur_fp
-            swipes_done = prior_swipes
-            swipes_to_unwind = replayed
-        else:
-            t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
-            start_step = 0
-            prev_bytes = _adb_screencap(target)
-            prev_fp = _content_fingerprint(prev_bytes)
-            path = os.path.join(theme_dir, "screen.png")
-            with open(path, "wb") as fh:
-                fh.write(prev_bytes)
-            taken.append((path, "default"))
-            last_image = os.path.relpath(path, out_dir)
-            print(f"captured {path}")
-            swipes_done = 0
-            swipes_to_unwind = 0
-
-        reached_end = False
-        last_step = start_step
-        for i in range(1, scroll_steps + 1):
-            step = start_step + i
-            adb(["shell", "input", "swipe", str(t_cx), str(t_y_bot), str(t_cx), str(t_y_top), str(t_dur)], target)
-            time.sleep(0.7)
-            cur_bytes = _adb_screencap(target)
-            cur_fp = _content_fingerprint(cur_bytes)
-            if cur_fp == prev_fp:
-                reached_end = True
-                print(f"{theme} scroll {step}: reached end of page, stopping early")
-                break
-            swipes_done += 1
-            swipes_to_unwind += 1
-            last_step = step
-            spath = os.path.join(theme_dir, f"screen-scroll-{step}.png")
-            with open(spath, "wb") as fh:
-                fh.write(cur_bytes)
-            taken.append((spath, f"scroll-{step}"))
-            last_image = os.path.relpath(spath, out_dir)
-            print(f"captured {spath}")
-            prev_fp = cur_fp
-
-        scroll_state[theme] = {
-            "screen_size": [w, h],
-            "swipe": {"cx": t_cx, "y_bot": t_y_bot, "y_top": t_y_top, "duration_ms": t_dur},
-            "last_step": last_step,
-            "swipes_done": swipes_done,
-            "offset_px": swipes_done * max(0, t_y_bot - t_y_top),
-            "reached_end": reached_end,
-            "last_image": last_image,
-            "last_fingerprint": prev_fp,
-            "updated": now(),
-        }
-        dump(state_path, scroll_state)
-
-        for _ in range(swipes_to_unwind):
-            adb(["shell", "input", "swipe", str(t_cx), str(t_y_top), str(t_cx), str(t_y_bot), "300"], target)
-            time.sleep(0.4)
-    adb(["shell", "cmd", "uimode", "night", "no"], target)
     manifest = {
         "label": label,
         "when": now(),
-        "device": target or "all attached devices",
+        "devices": targets,
+        "themes": themes,
         "theme_note": "theme toggled with `adb shell cmd uimode night`; ignore if the app hard-codes its theme",
         "scroll_state": "scroll_state.json",
-        "images": [{"file": os.path.relpath(pth, out_dir), "theme": pth.split(os.sep)[-2], "state": state}
-                   for pth, state in taken],
+        "images": [{"file": os.path.relpath(pth, out_dir), "theme": th, "state": st, "device": dv}
+                   for pth, th, st, dv in taken],
     }
+    if stitched_files:
+        manifest["stitched_local_only"] = [os.path.relpath(p, root) for p in stitched_files]
     dump(manifest_path, manifest)
 
 
@@ -316,46 +849,132 @@ def cmd_size(args):
     print(f"{path} {w}x{h} -> {out} {im.size[0]}x{im.size[1]}")
 
 
+# ---------- brief (true randomized blind A/B + auto upload resize + clipboard) ----------
+
 def cmd_brief(args):
     root, label = args.run_dir, args.label
     cfg = config_for(root)
-    compare = load(os.path.join(rd(root, label), "compare.json")) if args.compare else None
+    no_clip = bool(getattr(args, "no_clip", False))
+    themes = cfg.get("themes") or list(DEFAULT_THEMES)
+    upload_root = os.path.join(root, "upload", label)
+
     if args.compare:
         previous = load(os.path.join(rd(root, args.compare), "verdict.json"))
-        if not previous:
-            die(f"round {args.compare} has no verdict.json; pick a round that was kept")
-        template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "compare.md"), encoding="utf-8").read()
+        criteria = (previous or {}).get("criteria") or cfg.get("criteria") or []
+        if not criteria:
+            die(f"round {args.compare} has no verdict.json and config has no criteria")
+
         os.makedirs(rd(root, label), exist_ok=True)
+        map_path = os.path.join(rd(root, label), "mapping.json")
+        mapping = load(map_path)
+        if not mapping:
+            mapping = random.choice([{"A": "kept", "B": "new"}, {"A": "new", "B": "kept"}])
+            dump(map_path, mapping)
+
+        src_for = {"kept": os.path.join(root, "shots", args.compare), "new": os.path.join(root, "shots", label)}
+        dir_a = os.path.join(upload_root, "A")
+        dir_b = os.path.join(upload_root, "B")
+        _prepare_upload_dir(src_for[mapping["A"]], dir_a)
+        _prepare_upload_dir(src_for[mapping["B"]], dir_b)
+
+        template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "compare.md"), encoding="utf-8").read()
         out = os.path.join(rd(root, label), "prompt-compare.md")
         body = (template
                 .replace("{{SCREEN}}", cfg.get("screen", "the screen"))
-                .replace("{{CRITERIA}}", "\n".join(f"- **{c}**" for c in previous["criteria"]))
-                .replace("{{SETTLED}}", cfg.get("settled") or "(none yet)"))
+                .replace("{{CRITERIA}}", "\n".join(f"- **{c}**" for c in criteria))
+                .replace("{{SETTLED}}", format_settled(cfg)))
         open(out, "w", encoding="utf-8").write(body)
-        print(f"write this file: {out}")
-        print(f"attach: folder A = {os.path.abspath(os.path.join(root, 'shots', args.compare))}/  "
-              f"folder B = {os.path.abspath(os.path.join(root, 'shots', label))}/")
+        copied = False if no_clip else _clip_copy(body)
+        print(f"prompt   : {out}" + ("  [copied to clipboard]" if copied else ""))
+        print(f"folder A : {os.path.abspath(dir_a)}/   (blind randomized, resized <=1100px)")
+        print(f"folder B : {os.path.abspath(dir_b)}/   (blind randomized, resized <=1100px)")
+        print(f"then     : {nxt('finish', root, f'{label} --compare --clip')}")
     else:
         template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "score.md"), encoding="utf-8").read()
         os.makedirs(rd(root, label), exist_ok=True)
         if cfg.get("missing") or not cfg.get("criteria"):
-            print("WARNING: no criteria on record, so the rubric in this prompt is empty. "
-                  "The reviewer will invent keys. Run plan first, or retry with --criteria.", file=sys.stderr)
+            print("WARNING: no criteria on record, so the rubric in this prompt is empty.", file=sys.stderr)
+        _prepare_upload_dir(os.path.join(root, "shots", label), upload_root)
         out = os.path.join(rd(root, label), "prompt.md")
         body = (template
                 .replace("{{SCREEN}}", cfg.get("screen", "the screen"))
                 .replace("{{PRODUCT}}", cfg.get("product", "(describe the app in one line here)"))
-                .replace("{{THEMES}}", ", ".join(THEMES))
+                .replace("{{THEMES}}", ", ".join(themes))
                 .replace("{{CRITERIA}}", "\n".join(f"- **{c}**: " for c in cfg.get("criteria", [])) or "(three to five criteria)")
-                .replace("{{SETTLED}}", cfg.get("settled") or "(none yet)"))
+                .replace("{{SETTLED}}", format_settled(cfg)))
         open(out, "w", encoding="utf-8").write(body)
-        print(f"write this file: {out}")
-        print(f"attach: every image under {os.path.abspath(os.path.join(root, 'shots', label))}/")
-    if args.compare:
-        print(f"then: {nxt('save', root, f'{label} <reply-file> --compare {args.compare}')}")
-    else:
-        print(f"then: {nxt('save', root, f'{label} <reply-file>')}")
+        copied = False if no_clip else _clip_copy(body)
+        print(f"prompt : {out}" + ("  [copied to clipboard]" if copied else ""))
+        print(f"attach : all images in {os.path.abspath(upload_root)}/  (resized <=1100px)")
+        print(f"then   : {nxt('finish', root, f'{label} --clip')}")
 
+
+# ---------- optional --api reviewer (stdlib only) ----------
+
+def _call_vision_api(provider, prompt_text, image_entries, model=None, api_url=None):
+    """Call Gemini or OpenAI-compatible Vision API using stdlib urllib only.
+
+    image_entries: list of (label_text, file_path)
+    """
+    provider = provider.lower()
+    if provider == "gemini":
+        key = os.environ.get("GEMINI_API_KEY")
+        if not key:
+            die("GEMINI_API_KEY environment variable is not set")
+        mdl = model or os.environ.get("HILLCLIMB_API_MODEL", "gemini-2.5-flash")
+        url = api_url or f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={key}"
+        parts = [{"text": prompt_text}]
+        for tag, path in image_entries:
+            if tag:
+                parts.append({"text": f"[Image: {tag}]"})
+            with open(path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            mime = "image/jpeg" if path.lower().endswith((".jpg", ".jpeg")) else "image/png"
+            parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        payload = {"contents": [{"parts": parts}]}
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+        except Exception as exc:
+            die(f"Gemini API call failed: {exc}")
+
+    elif provider in ("openai", "openrouter"):
+        key = os.environ.get("OPENROUTER_API_KEY") if provider == "openrouter" else (
+            os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENROUTER_API_KEY")
+        )
+        if not key:
+            die("set OPENAI_API_KEY or OPENROUTER_API_KEY to use --api openai/openrouter")
+        default_url = ("https://openrouter.ai/api/v1/chat/completions"
+                       if (provider == "openrouter" or not os.environ.get("OPENAI_API_KEY"))
+                       else "https://api.openai.com/v1/chat/completions")
+        url = api_url or os.environ.get("HILLCLIMB_API_URL", default_url)
+        mdl = model or os.environ.get("HILLCLIMB_API_MODEL", "gpt-4o-mini")
+        content = [{"type": "text", "text": prompt_text}]
+        for tag, path in image_entries:
+            if tag:
+                content.append({"type": "text", "text": f"[Image: {tag}]"})
+            with open(path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            mime = "image/jpeg" if path.lower().endswith((".jpg", ".jpeg")) else "image/png"
+            content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        payload = {"model": mdl, "messages": [{"role": "user", "content": content}]}
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                                     method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"]
+        except Exception as exc:
+            die(f"Vision API call failed: {exc}")
+    else:
+        die(f"unknown --api provider '{provider}'; use gemini, openai, or openrouter")
+
+
+# ---------- save / noise / diff ----------
 
 def extract_json(text):
     blocks = re.findall(r"```json\s*(.*?)```", text, re.S) or re.findall(r"```\s*(\{.*?\})\s*```", text, re.S)
@@ -391,22 +1010,30 @@ def validate_scores(doc, criteria):
 
 def cmd_save(args):
     root, label = args.run_dir, args.label
-    text = open(args.reply, encoding="utf-8").read() if args.reply and args.reply != "-" else sys.stdin.read()
-    raw = os.path.join(rd(root, label), "reply.txt")
+    if getattr(args, "clip", False):
+        text = _clip_paste()
+    elif args.reply and args.reply != "-":
+        text = open(args.reply, encoding="utf-8").read()
+    else:
+        text = sys.stdin.read()
+
+    fname = "reply-compare.txt" if args.compare else "reply.txt"
+    raw = os.path.join(rd(root, label), fname)
     os.makedirs(os.path.dirname(raw), exist_ok=True)
     open(raw, "w", encoding="utf-8").write(text)
     doc = extract_json(text)
     if doc is None:
-        dump(os.path.join(rd(root, label), "verdict.json"),
+        vfile = "compare-verdict.json" if args.compare else "verdict.json"
+        dump(os.path.join(rd(root, label), vfile),
              {"complete": False, "reason": "no parseable JSON block in the reply", "saved": now()})
         print("PENDING: the reply had no JSON block. Ask for the template's Output block verbatim.")
         sys.exit(PENDING)
     cfg = config_for(root)
     if args.compare:
         previous = load(os.path.join(rd(root, args.compare), "verdict.json"))
-        if not previous or not previous.get("complete"):
-            die(f"round {args.compare} is not complete; cannot compare against it")
-        criteria = previous["criteria"]
+        criteria = (previous or {}).get("criteria") or cfg.get("criteria") or []
+        if not criteria:
+            die(f"round {args.compare} is not complete and config has no criteria; cannot compare")
         better = doc.get("better") or {}
         problems = [f"missing {k}" for k in criteria + ["overall"] if k not in better]
         bad = {k: v for k, v in better.items() if v not in ("A", "B", "same")}
@@ -476,6 +1103,22 @@ def cmd_noise(args):
 
 
 def cmd_diff(args):
+    fast = bool(getattr(args, "fast", False))
+    compare = complete(args.run_dir, args.new, "compare")
+    pick = compare.get("better_overall") if compare else None
+
+    if fast:
+        print(f"mode: fast (blind A/B only, no score pass)")
+        print(f"blind pick: {pick or 'not run'}")
+        if pick == "new":
+            print("PASS: reviewer prefers the new capture (fast mode) -> keep")
+            return
+        if pick == "same":
+            print("FAIL: reviewer saw no difference -> revert")
+        else:
+            print("FAIL: reviewer preferred the kept version or no comparison saved -> revert")
+        sys.exit(1)
+
     old, new = complete(args.run_dir, args.kept), complete(args.run_dir, args.new)
     if not old or not new or "scores" not in old or "scores" not in new:
         die(f"round {args.kept if not old else args.new} is incomplete: decision pending", PENDING)
@@ -489,8 +1132,6 @@ def cmd_diff(args):
         print(f"{key}: {old['scores'][key]} -> {value} ({mark}{delta})")
         if delta < -noise:
             fell.append(f"{key} {mark}{delta}")
-    compare = complete(args.run_dir, args.new, "compare")
-    pick = compare.get("better_overall") if compare else None
     print(f"blind pick: {pick or 'not run'}")
     if fell:
         print(f"FAIL: fell beyond noise ({noise}): {', '.join(fell)} -> revert")
@@ -505,43 +1146,49 @@ def cmd_diff(args):
     sys.exit(1)
 
 
+# ---------- orchestration (start / finish / next) ----------
 
 def pick_label(root):
-    """0 for the first capture, then 1, 2, 3... skipping labels that already have a verdict."""
     base = os.path.join(root, "rounds")
     if not os.path.isdir(base):
         return "0"
     if not os.path.exists(os.path.join(base, "0", "verdict.json")):
         return "0"
     n = 1
-    while os.path.exists(os.path.join(base, str(n), "verdict.json")):
+    while (os.path.exists(os.path.join(base, str(n), "verdict.json")) or
+           os.path.exists(os.path.join(base, str(n), "compare-verdict.json"))):
         n += 1
     return str(n)
 
 
 def last_kept(root, exclude=None):
-    """Highest numbered round with a saved score, skipping the one being judged and the 0b repeat."""
     base = os.path.join(root, "rounds")
     if not os.path.isdir(base):
         return None
-    done = [d for d in os.listdir(base)
-            if d.isdigit() and d != exclude
-            and load(os.path.join(base, d, "verdict.json"), {}).get("complete")]
+    done = []
+    for d in os.listdir(base):
+        if not d.isdigit() or d == exclude:
+            continue
+        c = load(os.path.join(base, d, "compare-verdict.json"), {})
+        v = load(os.path.join(base, d, "verdict.json"), {})
+        if c.get("complete") and c.get("better_overall") == "new":
+            done.append(d)
+        elif not c and v.get("complete"):
+            done.append(d)
     return max(done, key=int) if done else None
 
 
 ACTION = """
 \033[1m--- ACTION REQUIRED from you (one step) ---\033[0m
  1. Open a NEW chat in another model window (a different model, not this agent).
- 2. Attach the images listed above, and paste the prompt file named above verbatim.
- 3. Save its whole reply to a file, then run:
+ 2. Attach the resized images from the folder above, and paste (already on your clipboard!).
+ 3. Copy its reply, then run:
 
     \033[1m{cmd}\033[0m
 """
 
 
 def cmd_start(args):
-    """Capture, write the prompt, and print the single next command. One verb for a round."""
     root = args.run_dir
     if not args.golden and not shutil.which("adb"):
         die("adb is not on PATH, so there is nothing to capture from. Install platform-tools, "
@@ -549,35 +1196,88 @@ def cmd_start(args):
     if not os.path.exists(os.path.join(root, "config.json")):
         if not (args.screen and args.criteria):
             die('first run needs --screen "..." and --criteria "a,b,c". After that they are remembered.')
-        cmd_plan(argparse.Namespace(run_dir=root, screen=args.screen, criteria=args.criteria, rounds=args.rounds))
+        cmd_plan(argparse.Namespace(run_dir=root, screen=args.screen, criteria=args.criteria,
+                                    rounds=args.rounds, themes=args.themes))
         print()
     label = args.label or pick_label(root)
     if args.golden:
         print(f"--golden: using the images already in {os.path.join(root, 'shots', label)}/")
     else:
-        cmd_shots(argparse.Namespace(run_dir=root, label=label, both=args.both, emu=args.emu, device=args.device, scroll=args.scroll, resume=args.resume))
+        cmd_shots(argparse.Namespace(
+            run_dir=root, label=label, both=args.both, emu=args.emu, device=args.device,
+            scroll=args.scroll, resume=args.resume, stitch=args.stitch, themes=args.themes,
+        ))
     print()
-    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None))
-    print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} reply-{label}.txt')}"))
+
+    if args.fast:
+        kept = args.kept or last_kept(root, exclude=label)
+        if not kept or kept == label:
+            die("fast mode needs a previous kept round to compare against; run a normal baseline first")
+        cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=args.no_clip or bool(args.api)))
+        if args.api:
+            _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True, noise=None)
+            return
+        print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare --clip --fast')}"))
+        return
+
+    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None, no_clip=args.no_clip or bool(args.api)))
+    if args.api:
+        prompt_path = os.path.join(rd(root, label), "prompt.md")
+        prompt_text = open(prompt_path, encoding="utf-8").read()
+        imgs = [(rel, full) for rel, full in _collect_images(os.path.join(root, "upload", label))]
+        print(f"\ncalling {args.api} vision API ({len(imgs)} image(s))...")
+        reply_text = _call_vision_api(args.api, prompt_text, imgs, args.api_model, args.api_url)
+        reply_file = os.path.join(rd(root, label), "api-reply.txt")
+        open(reply_file, "w", encoding="utf-8").write(reply_text)
+        cmd_finish(argparse.Namespace(
+            run_dir=root, label=label, reply=reply_file, compare=None, clip=False,
+            kept=args.kept, noise=None, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
+            no_clip=True,
+        ))
+        return
+
+    print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --clip')}"))
+
+
+def _run_api_compare(root, label, kept, provider, model, api_url, fast=False, noise=None):
+    prompt_path = os.path.join(rd(root, label), "prompt-compare.md")
+    prompt_text = open(prompt_path, encoding="utf-8").read()
+    imgs = []
+    for folder in ("A", "B"):
+        for rel, full in _collect_images(os.path.join(root, "upload", label, folder)):
+            imgs.append((f"folder {folder} / {rel}", full))
+    print(f"\ncalling {provider} vision API for blind A/B ({len(imgs)} image(s))...")
+    reply_text = _call_vision_api(provider, prompt_text, imgs, model, api_url)
+    reply_file = os.path.join(rd(root, label), "api-compare-reply.txt")
+    open(reply_file, "w", encoding="utf-8").write(reply_text)
+    cmd_save(argparse.Namespace(run_dir=root, label=label, reply=reply_file, compare=kept, clip=False))
+    print()
+    cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, noise=noise, fast=fast))
 
 
 def cmd_finish(args):
-    """Save a reviewer reply and advance the climb by itself: noise after 0b, compare after a score."""
     root, label = args.run_dir, args.label
-    if args.reply:
-        cmd_save(argparse.Namespace(run_dir=root, label=label, reply=args.reply, compare=None))
-        print()
-    elif not args.compare:
-        die("give the reply file: hillclimb finish <run-dir> <round> <reply-file>")
+    use_clip = bool(getattr(args, "clip", False))
+    fast = bool(getattr(args, "fast", False))
+    is_compare = args.compare is not None
 
-    if args.compare:
+    if is_compare:
         kept = args.kept or last_kept(root, exclude=label)
         if not kept or kept == label:
             die(f"no kept round to compare round {label} against; pass --kept <round>")
-        cmd_save(argparse.Namespace(run_dir=root, label=label, reply=args.compare, compare=kept))
+        comp_reply = None if args.compare == "__CLIP__" else args.compare
+        if not comp_reply and not use_clip:
+            die("give the compare reply file or pass --clip: hc finish <round> --compare --clip")
+        cmd_save(argparse.Namespace(run_dir=root, label=label, reply=comp_reply, compare=kept, clip=use_clip and not comp_reply))
         print()
-        cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, noise=args.noise))
+        cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, noise=args.noise, fast=fast))
         return
+
+    if args.reply or use_clip:
+        cmd_save(argparse.Namespace(run_dir=root, label=label, reply=args.reply, compare=None, clip=use_clip and not args.reply))
+        print()
+    else:
+        die("give the reply file or pass --clip: hc finish <round> --clip")
 
     if label == "0b":
         cmd_noise(argparse.Namespace(run_dir=root))
@@ -586,16 +1286,21 @@ def cmd_finish(args):
     if label in ("0", "review"):
         print(f"next: {nxt('start', root, '--label 0b')}   # same images, second pass: measures noise")
         return
+
     kept = args.kept or last_kept(root, exclude=label)
     if not kept or kept == label:
         print(f"next: {nxt('start', root)}     # no kept round to compare against yet")
         return
-    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept))
-    print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare reply-{label}c.txt')}"))
+
+    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=getattr(args, "no_clip", False) or bool(getattr(args, "api", None))))
+    if getattr(args, "api", None):
+        _run_api_compare(root, label, kept, args.api, getattr(args, "api_model", None),
+                         getattr(args, "api_url", None), fast=False, noise=args.noise)
+        return
+    print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare --clip')}"))
 
 
 def cmd_next(args):
-    """Print the one command that comes next, whatever state the run is in."""
     root = args.run_dir
     if not os.path.exists(os.path.join(root, "config.json")):
         print(nxt('start', root, '--screen "<screen name>" --criteria "clarity,layout,spacing"'))
@@ -605,7 +1310,7 @@ def cmd_next(args):
     pending = [d for d in sorted(labels)
                if load(os.path.join(rounds, d, "verdict.json"), {}).get("complete") is False]
     if pending:
-        print(nxt("finish", root, f"{pending[0]} <reply-file>") + "   # the last reply was missing or refused")
+        print(nxt("finish", root, f"{pending[0]} --clip") + "   # the last reply was missing or refused")
         return
     if "0" not in labels or not load(os.path.join(rounds, "0", "verdict.json"), {}).get("complete"):
         print(nxt("start", root))
@@ -619,23 +1324,78 @@ def cmd_next(args):
         return
     kept = last_kept(root, exclude=label)
     if kept and kept != label and not os.path.exists(os.path.join(rounds, label, "compare-verdict.json")):
-        print(f"{nxt('finish', root, f'{label} --compare reply-{label}c.txt')}")
+        print(nxt("finish", root, f"{label} --compare --clip"))
         return
     print(nxt("status", root))
 
 
+# ---------- 0-token Flutter static preflight check ----------
 
-# ---------- reporting views ----------
+PREFLIGHT_RULES = [
+    ("hardcoded-color", re.compile(r"\bColor\s*\(\s*0x[0-9a-fA-F]{6,8}\s*\)"),
+     "Hard-coded hex Color(...); prefer Theme.of(context).colorScheme tokens for dark mode."),
+    ("raw-grey-bw", re.compile(r"\bColors\.(grey|black\d*|white\d*)\b"),
+     "Raw Colors.grey/black/white; check contrast and dark mode with colorScheme.onSurface."),
+    ("raw-fontsize", re.compile(r"\bfontSize\s*:\s*\d"),
+     "Raw fontSize; prefer Material 3 textTheme tokens (titleMedium, bodyMedium, labelSmall)."),
+    ("wide-fixed-box", re.compile(r"\bwidth\s*:\s*(3[2-9]\d|[4-9]\d\d|\d{4,})\b"),
+     "Fixed width >= 320px; risks horizontal overflow on 320dp screens."),
+]
+
+
+def cmd_preflight(args):
+    target = args.target
+    dart_files = []
+    if os.path.isfile(target) and target.endswith(".dart"):
+        dart_files = [target]
+    elif os.path.isdir(target):
+        for dp, _, files in os.walk(target):
+            for f in sorted(files):
+                if f.endswith(".dart") and not f.endswith((".g.dart", ".freezed.dart")):
+                    dart_files.append(os.path.join(dp, f))
+    else:
+        die(f"preflight: path not found or not a .dart file/dir: {target}")
+
+    issues = []
+    for path in dart_files:
+        text = open(path, encoding="utf-8", errors="ignore").read()
+        lines = text.splitlines()
+        if "Scaffold(" in text and "SafeArea(" not in text:
+            issues.append((path, 1, "missing-safearea", "Scaffold found without SafeArea; verify status/gesture bar insets."))
+        if "MaterialApp(" in text and "debugShowCheckedModeBanner: false" not in text:
+            issues.append((path, 1, "debug-banner", "MaterialApp without `debugShowCheckedModeBanner: false`; banner leaks into shots."))
+        for idx, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            for code, rx, msg in PREFLIGHT_RULES:
+                if rx.search(line):
+                    issues.append((path, idx, code, msg))
+
+    if not issues:
+        print(f"preflight OK: checked {len(dart_files)} file(s), 0 UI warnings.")
+        return
+
+    print(f"preflight: {len(issues)} warning(s) across {len(dart_files)} file(s):\n")
+    for path, lineno, code, msg in issues:
+        print(f"  [{code:<16}] {path}:{lineno}")
+        print(f"                     {msg}")
+    if args.strict:
+        sys.exit(1)
+
+
+# ---------- reporting views (logs + compare-html with Diff Heatmap) ----------
 
 def round_rows(root):
-    """Every round in order with its state, for logs and the HTML review."""
     base = os.path.join(root, "rounds")
     if not os.path.isdir(base):
         return []
     rows = []
+
     def natural(name):
         m = re.match(r"(\d+)(.*)$", name)
         return (0, int(m.group(1)), m.group(2)) if m else (1, 0, name)
+
     for d in sorted(os.listdir(base), key=natural):
         score = load(os.path.join(base, d, "verdict.json"))
         comp = load(os.path.join(base, d, "compare-verdict.json"))
@@ -674,8 +1434,10 @@ def cmd_logs(args):
 
     head = ["round", "state"] + criteria + ["overall", "pick"]
     widths = [max(len(h), 6) for h in head]
+
     def line(cells):
         return "  ".join(str(c).ljust(w) for c, w in zip(cells, widths))
+
     print(line(head))
     print("-" * (sum(widths) + 2 * (len(widths) - 1)))
     previous = {}
@@ -736,6 +1498,7 @@ h1 { font-size: 20px; margin: 0 0 4px; }
 h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .06em; color: #9aa3b2; margin: 28px 0 10px; }
 .meta { color: #9aa3b2; font-size: 13px; }
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.grid.cols3 { grid-template-columns: repeat(3, 1fr); }
 figure { margin: 0; background: #171a21; border: 1px solid #252a34; border-radius: 10px; overflow: hidden; }
 figure img { display: block; width: 100%; height: auto; background: #000; }
 figcaption { padding: 8px 10px; font-size: 12px; color: #9aa3b2; border-bottom: 1px solid #252a34; }
@@ -762,21 +1525,12 @@ def cmd_compare_html(args):
     kept = args.kept or last_kept(root, exclude=label)
     prev = rows.get(kept) if kept else None
 
-    def images(lbl):
-        base = os.path.join(root, "shots", lbl)
-        found = {}
-        if os.path.isdir(base):
-            for dirpath, _, files in os.walk(base):
-                for name in files:
-                    if name.lower().endswith((".png", ".jpg", ".jpeg")):
-                        full = os.path.join(dirpath, name)
-                        found[os.path.relpath(full, base)] = full
-        return found
-
-    new_imgs, old_imgs = images(label), images(kept) if kept else {}
+    new_imgs = dict(_collect_images(os.path.join(root, "shots", label)))
+    old_imgs = dict(_collect_images(os.path.join(root, "shots", kept))) if kept else {}
     pairs = sorted(set(new_imgs) | set(old_imgs))
-    out_dir = root
-    html_path = os.path.join(out_dir, f"review-{label}.html")
+    html_path = os.path.join(root, f"review-{label}.html")
+    has_diff = bool(kept) and _has_pillow()
+
     parts = [f"<!doctype html><meta charset='utf-8'><title>{label} review</title><style>{CSS}</style>"]
     parts.append(f"<h1>{cfg.get('screen')} — round {label}</h1>")
     state = state_of(rows[label])
@@ -804,24 +1558,34 @@ def cmd_compare_html(args):
             parts.append(f"<tr><td>{key}</td><td>{a}</td><td>{b}</td><td>{mark}</td></tr>")
         parts.append("</table>")
 
-    parts.append(f"<h2>Captures</h2><div class='grid'>")
+    def img_src(fpath):
+        if args.embed:
+            with open(fpath, "rb") as fh:
+                return "data:image/png;base64," + base64.b64encode(fh.read()).decode("ascii")
+        return os.path.relpath(fpath, os.path.dirname(html_path)).replace(os.sep, "/")
+
+    grid_cls = "grid cols3" if has_diff else "grid"
+    parts.append(f"<h2>Captures</h2><div class='{grid_cls}'>")
     for rel in pairs:
-        for lbl, store, tag in ((f"round {kept}" if kept else "kept", old_imgs, "old"), (f"round {label}", new_imgs, "new")):
-            src = None
+        for lbl, store in ((f"round {kept}" if kept else "kept", old_imgs), (f"round {label}", new_imgs)):
             if rel in store:
-                target = os.path.relpath(store[rel], os.path.dirname(html_path))
-                if args.embed:
-                    import base64
-                    with open(store[rel], "rb") as fh:
-                        src = "data:image/png;base64," + base64.b64encode(fh.read()).decode()
-                else:
-                    src = target
-            if src:
                 parts.append(f"<figure><figcaption>{lbl} · {rel}</figcaption>"
-                             f"<img src='{src}' alt='{lbl} {rel}'></figure>")
+                             f"<img src='{img_src(store[rel])}' alt='{lbl} {rel}'></figure>")
             else:
                 parts.append(f"<figure><figcaption>{lbl} · {rel}</figcaption>"
                              f"<div style='padding:40px;text-align:center;color:#8d96a5'>not captured</div></figure>")
+        if has_diff:
+            if rel in old_imgs and rel in new_imgs:
+                diff_out = os.path.join(root, ".diff_cache", label, rel.replace(os.sep, "_"))
+                if _make_diff_heatmap(old_imgs[rel], new_imgs[rel], diff_out):
+                    parts.append(f"<figure><figcaption>diff heatmap · {rel}</figcaption>"
+                                 f"<img src='{img_src(diff_out)}' alt='diff {rel}'></figure>")
+                else:
+                    parts.append(f"<figure><figcaption>diff heatmap · {rel}</figcaption>"
+                                 f"<div style='padding:40px;text-align:center;color:#8d96a5'>diff unavailable</div></figure>")
+            else:
+                parts.append(f"<figure><figcaption>diff heatmap · {rel}</figcaption>"
+                             f"<div style='padding:40px;text-align:center;color:#8d96a5'>no pair</div></figure>")
     parts.append("</div>")
 
     if score.get("verdict") or comp.get("why"):
@@ -857,8 +1621,7 @@ def cmd_compare_html(args):
         import webbrowser
         webbrowser.open("file://" + os.path.abspath(html_path))
     elif not args.embed:
-        print("open it in a browser; images are linked relatively, so keep it inside the run dir "
-              "(or re-run with --embed for a single shareable file)")
+        print("open it in a browser (or re-run with --embed for a single shareable file)")
 
 
 def cmd_status(args):
@@ -883,13 +1646,13 @@ def cmd_status(args):
 
 def cmd_locate(args):
     root, label = args.run_dir, args.label
-    base = os.path.join(root, "shots", label)
+    base = os.path.join(root, "upload", label)
+    if not os.path.isdir(base):
+        base = os.path.join(root, "shots", label)
     if not os.path.isdir(base):
         die(f"no shots for {label}")
-    for dirpath, _, files in os.walk(base):
-        for name in sorted(files):
-            if name.lower().endswith((".png", ".jpg", ".jpeg")):
-                print(os.path.abspath(os.path.join(dirpath, name)))
+    for _, full in _collect_images(base):
+        print(os.path.abspath(full))
 
 
 def main():
@@ -897,13 +1660,13 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("plan"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
-    s.add_argument("--rounds", type=int, default=4); s.set_defaults(fn=cmd_plan)
+    s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes"); s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("shots"); s.add_argument("run_dir"); s.add_argument("label")
-    s.add_argument("--scroll", nargs="?", const=1, default=0, type=int,
-                   help="scroll down and capture N extra viewports per theme (stops early at end)")
-    s.add_argument("--resume", action="store_true",
-                   help="resume scrolling from the last saved position in shots/<label>/scroll_state.json")
+    s.add_argument("--themes", help="comma-separated themes: light, dark, or light,dark")
+    s.add_argument("--scroll", nargs="?", const=1, default=0, type=int)
+    s.add_argument("--resume", action="store_true")
+    s.add_argument("--stitch", action="store_true")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
     g.add_argument("--emu", action="store_true"); g.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_shots)
@@ -911,31 +1674,52 @@ def main():
     s = sub.add_parser("size"); s.add_argument("image"); s.add_argument("max_side", nargs="?", type=int, default=1100)
     s.set_defaults(fn=cmd_size)
 
-    s = sub.add_parser("brief"); s.add_argument("run_dir"); s.add_argument("label"); s.add_argument("--compare")
+    s = sub.add_parser("brief"); s.add_argument("run_dir"); s.add_argument("label")
+    s.add_argument("--compare"); s.add_argument("--no-clip", action="store_true")
     s.set_defaults(fn=cmd_brief)
 
     s = sub.add_parser("save"); s.add_argument("run_dir"); s.add_argument("label"); s.add_argument("reply", nargs="?")
-    s.add_argument("--compare"); s.set_defaults(fn=cmd_save)
+    s.add_argument("--compare"); s.add_argument("--clip", action="store_true")
+    s.set_defaults(fn=cmd_save)
 
     s = sub.add_parser("noise"); s.add_argument("run_dir"); s.set_defaults(fn=cmd_noise)
+
     s = sub.add_parser("diff"); s.add_argument("run_dir"); s.add_argument("kept"); s.add_argument("new")
-    s.add_argument("--noise", type=int); s.set_defaults(fn=cmd_diff)
+    s.add_argument("--noise", type=int); s.add_argument("--fast", action="store_true")
+    s.set_defaults(fn=cmd_diff)
+
     s = sub.add_parser("start"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
-    s.add_argument("--rounds", type=int, default=4); s.add_argument("--label")
-    s.add_argument("--no-compare", action="store_true", help="accepted for compatibility; start never compares")
-    s.add_argument("--golden", action="store_true", help="skip adb; use images already in shots/<label>/")
-    s.add_argument("--scroll", nargs="?", const=1, default=0, type=int,
-                   help="scroll down and capture N extra viewports per theme (stops early at end)")
-    s.add_argument("--resume", action="store_true",
-                   help="resume scrolling from the last saved position in shots/<label>/scroll_state.json")
+    s.add_argument("--rounds", type=int, default=4); s.add_argument("--label"); s.add_argument("--themes")
+    s.add_argument("--no-compare", action="store_true"); s.add_argument("--golden", action="store_true")
+    s.add_argument("--scroll", nargs="?", const=1, default=0, type=int)
+    s.add_argument("--resume", action="store_true"); s.add_argument("--stitch", action="store_true")
+    s.add_argument("--fast", action="store_true", help="blind A/B compare only (skip scoring pass)")
+    s.add_argument("--kept", help="kept round to compare against in --fast mode")
+    s.add_argument("--no-clip", action="store_true", help="do not copy prompt to clipboard")
+    s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="optional automated vision API call")
+    s.add_argument("--api-model"); s.add_argument("--api-url")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
     g.add_argument("--emu", action="store_true"); g.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_start)
 
     s = sub.add_parser("finish"); s.add_argument("run_dir"); s.add_argument("label"); s.add_argument("reply", nargs="?")
-    s.add_argument("--compare", metavar="REPLY", help="the blind-comparison reply file")
+    s.add_argument("--clip", action="store_true", help="read reviewer reply directly from clipboard")
+    s.add_argument("--compare", nargs="?", const="__CLIP__", metavar="REPLY",
+                   help="blind-comparison reply file (or omit filename when using --clip)")
     s.add_argument("--kept"); s.add_argument("--noise", type=int)
+    s.add_argument("--fast", action="store_true", help="decide on blind A/B only (no score check)")
+    s.add_argument("--no-clip", action="store_true")
+    s.add_argument("--api", choices=["gemini", "openai", "openrouter"])
+    s.add_argument("--api-model"); s.add_argument("--api-url")
     s.set_defaults(fn=cmd_finish)
+
+    s = sub.add_parser("settle"); s.add_argument("run_dir"); s.add_argument("decision", nargs="?")
+    s.add_argument("--list", action="store_true"); s.add_argument("--clear", action="store_true")
+    s.set_defaults(fn=cmd_settle)
+
+    s = sub.add_parser("preflight"); s.add_argument("target", help="Dart file or directory to inspect")
+    s.add_argument("--strict", action="store_true", help="exit 1 if any warning is found")
+    s.set_defaults(fn=cmd_preflight)
 
     s = sub.add_parser("next"); s.add_argument("run_dir"); s.set_defaults(fn=cmd_next)
     s = sub.add_parser("logs"); s.add_argument("run_dir"); s.add_argument("--round"); s.set_defaults(fn=cmd_logs)
