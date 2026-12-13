@@ -43,7 +43,8 @@ Preferred: the `hc` wrapper in the skill folder, which knows the python path and
 
 ```sh
 hc start                                   # capture + prompt + next command
-hc start --scroll [N]                      # also scroll down and capture N extra viewports (stops at end)
+hc start --scroll [N]                      # also scroll down and capture N extra viewports (stops at end; saves scroll_state.json)
+hc start --resume --scroll [N]             # continue scrolling from the last saved position in shots/<label>/scroll_state.json
 hc start --screen "<screen>" --criteria "a,b,c"   # first time only
 hc start --label 0b                        # second pass, measures noise
 hc finish <round> <reply-file>             # advances by itself

@@ -16,6 +16,8 @@ Verdict files are human-readable JSON under <run-dir>/rounds/<label>/.
 Exit code 3 means "decision still pending": a reply was missing or refused.
 """
 import argparse
+import hashlib
+import io
 import json
 import os
 import re
@@ -129,12 +131,41 @@ def _adb_screencap(device=None):
     return png.stdout.encode("latin-1") if isinstance(png.stdout, str) else png.stdout
 
 
+def _adb_devices():
+    listed = subprocess.run(["adb", "devices", "-j"], capture_output=True, text=True)
+    if listed.returncode == 0 and listed.stdout.strip().startswith("{"):
+        try:
+            devs = [d["serial"] for d in json.loads(listed.stdout).get("devices", []) if d.get("state") == "device"]
+            if devs:
+                return devs
+        except json.JSONDecodeError:
+            pass
+    plain = subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout or ""
+    devices = []
+    for line in plain.splitlines()[1:]:
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devices.append(parts[0])
+    return devices
+
+
+def _content_fingerprint(png_bytes):
+    """Hash the scrollable content region (excluding status/nav bars) so clock ticks don't defeat end-of-page detection."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        w, h = im.size
+        crop = im.crop((0, int(h * 0.10), w, int(h * 0.88)))
+        return hashlib.sha256(crop.tobytes()).hexdigest()
+    except Exception:
+        return hashlib.sha256(png_bytes).hexdigest()
+
+
 def cmd_shots(args):
     root, label = args.run_dir, args.label
     if not shutil.which("adb"):
         die("adb not found. Add platform-tools to PATH, or use `flutter screenshot` (see references/capture.md).")
-    listed = subprocess.run(["adb", "devices", "-j"], capture_output=True, text=True).stdout or "{}"
-    devices = [d["serial"] for d in json.loads(listed).get("devices", []) if d.get("state") == "device"]
+    devices = _adb_devices()
     if not devices:
         die("no device/emulator authorised. Run `adb devices` and accept the prompt on the phone.")
     target = None
@@ -156,38 +187,108 @@ def cmd_shots(args):
     out_dir = os.path.join(root, "shots", label)
     os.makedirs(out_dir, exist_ok=True)
     scroll_steps = getattr(args, "scroll", 0) or 0
-    w, h = _adb_size(target) if scroll_steps > 0 else (1080, 2400)
-    cx, y_bot, y_top = w // 2, int(h * 0.75), int(h * 0.25)
-    taken = []
+    resume = bool(getattr(args, "resume", False))
+    state_path = os.path.join(out_dir, "scroll_state.json")
+    scroll_state = load(state_path, {}) if resume else {}
+    if resume and not scroll_state:
+        die(f"no saved scroll state in {state_path}; capture without --resume first")
+    if resume and scroll_steps <= 0:
+        scroll_steps = 1
+
+    manifest_path = os.path.join(out_dir, "manifest.json")
+    existing_manifest = load(manifest_path, {}) if resume else {}
+    taken = [(os.path.join(out_dir, img["file"]), img["state"]) for img in existing_manifest.get("images", [])]
+
+    w, h = _adb_size(target) if (scroll_steps > 0 or resume) else (1080, 2400)
+    cx, y_bot, y_top, dur = w // 2, int(h * 0.75), int(h * 0.25), 350
     for theme in THEMES:
         theme_dir = os.path.join(out_dir, theme)
         os.makedirs(theme_dir, exist_ok=True)
         # Best effort: system dark mode. Flutter apps that read MediaQuery respect it.
         adb(["shell", "cmd", "uimode", "night", "yes" if theme == "dark" else "no"], target)
         time.sleep(1.2)
-        prev_bytes = _adb_screencap(target)
-        path = os.path.join(theme_dir, "screen.png")
-        with open(path, "wb") as fh:
-            fh.write(prev_bytes)
-        taken.append((path, "default"))
-        print(f"captured {path}")
-        swipes_done = 0
-        for step in range(1, scroll_steps + 1):
-            adb(["shell", "input", "swipe", str(cx), str(y_bot), str(cx), str(y_top), "350"], target)
-            swipes_done += 1
+
+        prev_theme = scroll_state.get(theme, {}) if resume else {}
+        if resume and prev_theme.get("reached_end"):
+            print(f"{theme}: already reached end of page at step {prev_theme.get('last_step', 0)}, skipping")
+            continue
+
+        if resume and prev_theme:
+            sw = prev_theme.get("swipe", {})
+            t_cx = sw.get("cx", cx)
+            t_y_bot = sw.get("y_bot", y_bot)
+            t_y_top = sw.get("y_top", y_top)
+            t_dur = sw.get("duration_ms", dur)
+            start_step = int(prev_theme.get("last_step", 0))
+            prior_swipes = int(prev_theme.get("swipes_done", start_step))
+            last_fp = prev_theme.get("last_fingerprint", "")
+            last_image = prev_theme.get("last_image", os.path.join(theme, "screen.png"))
+            cur_bytes = _adb_screencap(target)
+            cur_fp = _content_fingerprint(cur_bytes)
+            replayed = 0
+            if cur_fp != last_fp and prior_swipes > 0:
+                print(f"{theme}: restoring scroll position ({prior_swipes} swipes to step {start_step})...")
+                for _ in range(prior_swipes):
+                    adb(["shell", "input", "swipe", str(t_cx), str(t_y_bot), str(t_cx), str(t_y_top), str(t_dur)], target)
+                    replayed += 1
+                    time.sleep(0.5)
+                cur_bytes = _adb_screencap(target)
+                cur_fp = _content_fingerprint(cur_bytes)
+            prev_fp = cur_fp
+            swipes_done = prior_swipes
+            swipes_to_unwind = replayed
+        else:
+            t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
+            start_step = 0
+            prev_bytes = _adb_screencap(target)
+            prev_fp = _content_fingerprint(prev_bytes)
+            path = os.path.join(theme_dir, "screen.png")
+            with open(path, "wb") as fh:
+                fh.write(prev_bytes)
+            taken.append((path, "default"))
+            last_image = os.path.relpath(path, out_dir)
+            print(f"captured {path}")
+            swipes_done = 0
+            swipes_to_unwind = 0
+
+        reached_end = False
+        last_step = start_step
+        for i in range(1, scroll_steps + 1):
+            step = start_step + i
+            adb(["shell", "input", "swipe", str(t_cx), str(t_y_bot), str(t_cx), str(t_y_top), str(t_dur)], target)
             time.sleep(0.7)
             cur_bytes = _adb_screencap(target)
-            if cur_bytes == prev_bytes:
-                print(f"scroll {step}: reached end of page, stopping early")
+            cur_fp = _content_fingerprint(cur_bytes)
+            if cur_fp == prev_fp:
+                reached_end = True
+                print(f"{theme} scroll {step}: reached end of page, stopping early")
                 break
+            swipes_done += 1
+            swipes_to_unwind += 1
+            last_step = step
             spath = os.path.join(theme_dir, f"screen-scroll-{step}.png")
             with open(spath, "wb") as fh:
                 fh.write(cur_bytes)
             taken.append((spath, f"scroll-{step}"))
+            last_image = os.path.relpath(spath, out_dir)
             print(f"captured {spath}")
-            prev_bytes = cur_bytes
-        for _ in range(swipes_done):
-            adb(["shell", "input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "300"], target)
+            prev_fp = cur_fp
+
+        scroll_state[theme] = {
+            "screen_size": [w, h],
+            "swipe": {"cx": t_cx, "y_bot": t_y_bot, "y_top": t_y_top, "duration_ms": t_dur},
+            "last_step": last_step,
+            "swipes_done": swipes_done,
+            "offset_px": swipes_done * max(0, t_y_bot - t_y_top),
+            "reached_end": reached_end,
+            "last_image": last_image,
+            "last_fingerprint": prev_fp,
+            "updated": now(),
+        }
+        dump(state_path, scroll_state)
+
+        for _ in range(swipes_to_unwind):
+            adb(["shell", "input", "swipe", str(t_cx), str(t_y_top), str(t_cx), str(t_y_bot), "300"], target)
             time.sleep(0.4)
     adb(["shell", "cmd", "uimode", "night", "no"], target)
     manifest = {
@@ -195,10 +296,11 @@ def cmd_shots(args):
         "when": now(),
         "device": target or "all attached devices",
         "theme_note": "theme toggled with `adb shell cmd uimode night`; ignore if the app hard-codes its theme",
+        "scroll_state": "scroll_state.json",
         "images": [{"file": os.path.relpath(pth, out_dir), "theme": pth.split(os.sep)[-2], "state": state}
                    for pth, state in taken],
     }
-    dump(os.path.join(out_dir, "manifest.json"), manifest)
+    dump(manifest_path, manifest)
 
 
 def cmd_size(args):
@@ -315,7 +417,7 @@ def cmd_save(args):
                  {"complete": False, "reason": "; ".join(problems), "saved": now()})
             print("PENDING: " + "; ".join(problems))
             sys.exit(PENDING)
-        mapping = load(os.path.join(rd(root, label), "mapping.json"))
+        mapping = load(os.path.join(rd(root, label), "mapping.json")) or {"A": "kept", "B": "new"}
         side = mapping["A"] if better["overall"] == "A" else mapping["B"] if better["overall"] == "B" else "same"
         verdict = {
             "complete": True, "kind": "compare", "against": args.compare,
@@ -453,7 +555,7 @@ def cmd_start(args):
     if args.golden:
         print(f"--golden: using the images already in {os.path.join(root, 'shots', label)}/")
     else:
-        cmd_shots(argparse.Namespace(run_dir=root, label=label, both=args.both, emu=args.emu, device=args.device, scroll=args.scroll))
+        cmd_shots(argparse.Namespace(run_dir=root, label=label, both=args.both, emu=args.emu, device=args.device, scroll=args.scroll, resume=args.resume))
     print()
     cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None))
     print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} reply-{label}.txt')}"))
@@ -800,6 +902,8 @@ def main():
     s = sub.add_parser("shots"); s.add_argument("run_dir"); s.add_argument("label")
     s.add_argument("--scroll", nargs="?", const=1, default=0, type=int,
                    help="scroll down and capture N extra viewports per theme (stops early at end)")
+    s.add_argument("--resume", action="store_true",
+                   help="resume scrolling from the last saved position in shots/<label>/scroll_state.json")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
     g.add_argument("--emu", action="store_true"); g.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_shots)
@@ -822,6 +926,8 @@ def main():
     s.add_argument("--golden", action="store_true", help="skip adb; use images already in shots/<label>/")
     s.add_argument("--scroll", nargs="?", const=1, default=0, type=int,
                    help="scroll down and capture N extra viewports per theme (stops early at end)")
+    s.add_argument("--resume", action="store_true",
+                   help="resume scrolling from the last saved position in shots/<label>/scroll_state.json")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
     g.add_argument("--emu", action="store_true"); g.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_start)
