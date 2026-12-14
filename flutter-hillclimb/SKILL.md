@@ -8,8 +8,8 @@ description: Improve one Flutter screen in reversible rounds, using screenshots 
 A small loop, no council, no delegation, no extra model accounts:
 
 1. You capture the screen from the emulator or a real phone.
-2. A **separate chat session** — the user's other model window — sees only the images plus a brief and scores them.
-3. The local script `scripts/hillclimb.py` tallies the reply, measures how much the same reviewer wobbles, compares before/after blindly, and prints keep or revert.
+2. A **separate chat session** — the user's other model window — sees only the images plus a brief: it scores the screen once at the baseline and, in each later round, makes one blind before/after comparison.
+3. The local script `scripts/hillclimb.py` tallies the reply, compares before/after blindly, gates on named regressions, and prints keep or revert.
 4. You keep the change or revert the commits. Never patch a losing change forward.
 
 You do the building. You never produce a score.
@@ -43,22 +43,24 @@ Preferred: the `hc` wrapper in the skill folder, which knows the python path and
 
 ```sh
 hc preflight lib/features/<screen>/        # 0-token static Flutter UI check before capturing
+hc lint [--path lib] [--strict]            # 0-token design lint; reports before the judge sees anything
 hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only
 hc start --scroll [N] [--stitch]           # exact 0px-overlap scroll + resized upload/ + auto-copy prompt
 hc start --resume --scroll [N]             # continue scrolling from last saved position
-hc start --fast                            # blind A/B compare only (saves 50% tokens on small tweaks)
+hc start --fast                            # (rounds >= 1 are always compare-only, so this is the default)
 hc start --api gemini                      # optional automated vision API (uses GEMINI_API_KEY)
-hc start --label 0b                        # second pass, measures noise
-hc finish <round> --clip                   # read reply straight from clipboard (or pass <reply-file>)
-hc finish <round> --compare --clip [--fast]  # true blind A/B verdict -> pass or revert
+hc start --label final                     # optional final score, reusing the last kept captures
+hc finish 0 <reply-file>                   # the baseline score (the only per-round score)
+hc finish <round> --compare <reply-file>   # the blind A/B verdict -> keep or revert
+hc finish <round> --skeptic <reply-file>   # contested round: one skeptic follow-up, then keep or revert
 hc settle "<decision>"                     # record a settled design decision so reviewer stops flagging it
 hc next | hc status | hc logs
 hc html [round] [--embed] [--open]         # before / after / diff heatmap in the browser
 ```
 
-Use `hc logs` before reporting a round: it lists the score movement per round and every finding that is
-still open. Use `hc html <round>` when showing the user before/after images; `--embed` makes one shareable
-file, `--open` opens it.
+Use `hc logs` before reporting a round: it lists each round's state, the blind pick, the named regressions, and
+every finding that is still open. Use `hc html <round>` when showing the user before/after images; `--embed`
+makes one shareable file, `--open` opens it.
 
 Without the wrapper:
 
@@ -68,20 +70,17 @@ H="python3 <skill-dir>/scripts/hillclimb.py"; run=".hillclimb/<screen>"
 # first time only: pass the screen and the agreed criteria, they are remembered after this
 $H start "$run" --screen "<screen>" --criteria "clarity,layout,spacing"
 
-# second pass on the same images - measures noise. Do this once per climb.
-$H start "$run" --label 0b
-
 # after each design change: capture + prompt again
 $H start "$run"
 ```
 
 Every `start` ends with **one** thing for the user: open a new chat with the listed images, paste the prompt
-file, save the reply, then run the single `finish` line it printed. The script advances itself:
-`finish` on a score writes the blind-comparison prompt, `finish --compare` prints keep or revert, and
-`finish` on `0b` runs the noise calculation.
+file, save the reply, then run the single `finish` line it printed. The script advances itself: `start` writes
+the round's one brief (a score at the baseline, a blind comparison otherwise), and `finish --compare` prints
+keep or revert.
 
 ```sh
-$H finish "$run" 1 reply-1.txt        # -> prints the next command
+$H finish "$run" 0 reply-0.txt        # baseline score -> prints the next command
 $H finish "$run" 1 --compare reply-1c.txt   # -> PASS (keep) or FAIL (revert)
 $H next "$run"                        # stuck? prints the one command that comes next
 $H status "$run"                      # where the climb stands
@@ -90,29 +89,43 @@ $H status "$run"                      # where the climb stands
 Do not ask the user to choose criteria keys per round, edit JSON, or assemble paths. The only questions
 they answer are the ones at setup, and the only manual step per pass is carrying the reply back.
 
-**Keep** only if the reviewer picked the new capture **and** no score fell by more than the noise.
-`same` counts as revert, a tie counts as revert. **Revert** otherwise, never patch a losing change forward.
+**Keep** only if the reviewer picked the new capture in the blind comparison **and** named no regression in it.
+A regression in the new capture is a hard block regardless of the pick. `same` counts as revert, a tie counts as revert.
+**Revert** otherwise, never patch a losing change forward.
 If separable fixes survive, recapture and judge them once as `<n>r`; if attribution is unclear, revert the round.
+
+The blind comparison alternates sides so position cannot carry a preference: odd rounds stage the new capture
+as `A` and the kept one as `B`; even rounds do the reverse. The reviewer is never told which is newer. `hc logs`
+warns when the last three decided rounds all picked the same folder — a likely position bias in the reviewer.
+
+A contested comparison — the pick is `same`, or the new capture is picked with exactly one named regression in it —
+gets one skeptic pass on the same images. The skeptic only confirms or retracts breakage; it never picks a winner.
 
 Capture rules that the script cannot check for you: same device type as the kept round, same content, no
 private data, no clock or version clue that gives away which capture is newer, and inspect every image before
-spending a reviewer pass. Read [references/capture.md](references/capture.md) when a platform needs a
+spending a reviewer pass. The script refuses a round whose captures are identical to the kept round (`PHANTOM`).
+Read [references/capture.md](references/capture.md) when a platform needs a
 different command, and [references/troubleshooting.md](references/troubleshooting.md) when a reply is refused.
 
 ## Stop, pause, finish
 
-Stop when the reviewer's overall is **9+ with no high-severity findings**, or when the budget is spent (report and ask before extending).
+**Stop early** when a round's blind pick is `same` and the skeptic names nothing concrete: the judge is saying there is nothing meaningful left to improve.
+
+**Stop** when the budget is spent (4 rounds by default). Run the optional final score (`hc start --label final`, then `hc finish final <reply-file>`), report what remains, and ask before extending.
 
 **Pause after two consecutive rounds with nothing kept**, even if told to continue automatically. One reviewer holds one repeated opinion; two losses is that opinion settling. Say what you would try differently and wait.
 
+Judge calls per climb: one baseline score, one blind comparison per round, a few skeptic passes only on contested rounds, and one optional final score — at most six plus skeptics for a four-round climb.
+
 Before reporting, run the behavior pass in [references/behavior-pass.md](references/behavior-pass.md): keyboard and focus, 320pt width, font scale 1.3, RTL, long strings, sheet and dialog placement. A still image cannot show any of those.
 
-Report in [references/reporting.md](references/reporting.md) format: the reviewer's sentence first, the score table, the noise, the blind pick, what changed, what stays open. Name the reviewer and the device used.
+Report in [references/reporting.md](references/reporting.md) format: the reviewer's sentence first, the score table, the blind pick, the named regressions, what changed, what stays open. Name the reviewer and the device used.
 
 ## Rules that do not change
 
 - You never write, guess, average or "sanity-check" a score.
-- One reviewer identity for the climb; a different model or window means a fresh directory and a new double baseline.
+- One reviewer identity for the climb; a different model or window means a fresh directory and a new baseline.
+- Run lint (free) before every capture; fix in-scope findings first; the judge only sees what remains.
 - The reviewer sees images and the brief only: no code, no diff, no round number, no hint.
 - Evidence folders are immutable per round; never overwrite `shots/<label>/`.
 - Flutter-specific defaults unless the user says otherwise: Material 3, respect `MediaQuery.textScalerOf`, test at 320dp wide, dark theme is a first-class state not an afterthought.
@@ -121,9 +134,10 @@ Report in [references/reporting.md](references/reporting.md) format: the reviewe
 
 | File | Holds |
 | --- | --- |
-| `scripts/hillclimb.py` | plan, capture, prompt, tally, noise, blind compare, diff. Standard library only. |
-| `assets/score.md` | The scoring prompt the reviewer receives. |
+| `scripts/hillclimb.py` | plan, capture, prompt, tally, blind compare, lint, diff. Standard library only. |
+| `assets/score.md` | The scoring prompt, used only for the baseline and the optional final. |
 | `assets/compare.md` | The blind A/B prompt. |
+| `assets/skeptic.md` | The skeptical follow-up prompt for a contested round. |
 | `references/capture.md` | Flutter capture per platform: adb, iOS simulator, Flutter tests, golden tests. |
 | `references/behavior-pass.md` | What screenshots cannot show. |
 | `references/reporting.md` | Report shapes. |

@@ -7,12 +7,12 @@ Subcommands
   size       <image> [max-side]                     downscale an image for upload
   brief      <run-dir> <label> [--compare OLD] [--no-clip]
   save       <run-dir> <label> [reply] [--compare OLD] [--clip]
-  noise      <run-dir>                              spread of the two baseline passes
-  diff       <run-dir> <kept-round> <new-round> [--noise N] [--fast]
-  start      <run-dir> [...]                        capture + resize + prompt + clipboard (or --api)
-  finish     <run-dir> <label> [reply] [--clip] [--compare [REPLY]] [--fast] [--api ...]
+  diff       <run-dir> <kept-round> <new-round> [--fast]
+  start      <run-dir> [...]                        capture + prompt: round 0 scores, rounds >= 1 blind A/B; --label final reuses the last kept captures
+  finish     <run-dir> <label> [reply] [--clip] [--compare [REPLY]] [--skeptic REPLY] [--api ...]
   settle     <run-dir> [decision] [--list|--clear]  record settled design decisions
   preflight  <dart-path> [--strict]                 0-token static Flutter UI check
+  lint       <run-dir> [--path lib] [--strict]      free design lint; writes lint.json before judging
   logs       <run-dir> [--round N]
   compare-html <run-dir> <label> [--kept N] [--embed] [--open]
   status     <run-dir>
@@ -27,7 +27,6 @@ import hashlib
 import io
 import json
 import os
-import random
 import re
 import shutil
 import subprocess
@@ -39,6 +38,9 @@ from datetime import datetime, timezone
 
 PENDING = 3
 CLI = os.environ.get("HILLCLIMB_BIN", "hillclimb")
+# One reviewer agrees with itself on the same images, so the score floor is a constant,
+# never a measured second pass.
+NOISE = 1
 
 
 def nxt(sub, root, rest=""):
@@ -340,6 +342,33 @@ def _content_fingerprint(png_bytes):
         return hashlib.sha256(crop.tobytes()).hexdigest()
     except Exception:
         return hashlib.sha256(png_bytes).hexdigest()
+
+
+def _theme_fingerprints(shots_dir):
+    """Map theme -> one content fingerprint over that theme's images (order-independent)."""
+    by_theme = {}
+    for rel, full in _collect_images(shots_dir):
+        parts = re.split(r"[\\/]", rel)
+        theme = next((p for p in parts if p in ("light", "dark")), parts[0])
+        with open(full, "rb") as fh:
+            by_theme.setdefault(theme, []).append(_content_fingerprint(fh.read()))
+    return {t: hashlib.sha256("".join(sorted(v)).encode()).hexdigest() for t, v in by_theme.items()}
+
+
+def phantom_guard(root, label, kept):
+    """True when every shared theme is identical to the kept round: a change that did not land."""
+    new_fp = _theme_fingerprints(os.path.join(root, "shots", label))
+    old_fp = _theme_fingerprints(os.path.join(root, "shots", kept))
+    shared = sorted(set(new_fp) & set(old_fp))
+    changed = [t for t in shared if new_fp[t] != old_fp[t]]
+    if shared and not changed:
+        print(f"PHANTOM: new capture is identical to kept round {kept} \u2014 fix the build/capture before judging")
+        return True
+    if changed:
+        print(f"changed themes vs round {kept}: {', '.join(changed)}")
+    else:
+        print(f"no matching themes with round {kept}; proceeding")
+    return False
 
 
 def _to_gray_strip(im, width=64, scale_y=1):
@@ -849,7 +878,47 @@ def cmd_size(args):
     print(f"{path} {w}x{h} -> {out} {im.size[0]}x{im.size[1]}")
 
 
-# ---------- brief (true randomized blind A/B + auto upload resize + clipboard) ----------
+# ---------- blind mapping, picks, position-bias watch ----------
+
+def round_number(label):
+    m = re.match(r"(\d+)", str(label))
+    return int(m.group(1)) if m else None
+
+
+def mapping_for(label):
+    """Odd rounds stage the new capture as A; even rounds stage it as B. Kept is the other folder."""
+    n = round_number(label)
+    if n is not None and n % 2 == 0:
+        return {"A": "kept", "B": "new"}
+    return {"A": "new", "B": "kept"}
+
+
+def picks_path(root):
+    return os.path.join(root, "picks.json")
+
+
+def record_pick(root, label, letter):
+    picks = load(picks_path(root), {}) or {}
+    picks[str(label)] = letter
+    dump(picks_path(root), picks)
+
+
+def _pick_order(label):
+    n = round_number(label)
+    return (0, n, str(label)) if n is not None else (1, 0, str(label))
+
+
+def bias_warning(root):
+    """Zero-token bias watch: 3 decided rounds picking the same folder A/B."""
+    picks = load(picks_path(root), {}) or {}
+    ordered = [picks[k] for k in sorted(picks, key=_pick_order)]
+    if len(ordered) >= 3 and len(set(ordered[-3:])) == 1 and ordered[-1] in ("A", "B"):
+        return (f"\u26a0\ufe0f possible position bias (3 consecutive picks of folder "
+                f"{ordered[-1]}) \u2014 consider a fresh reviewer session")
+    return None
+
+
+# ---------- brief (blind A/B + auto upload resize + clipboard) ----------
 
 def cmd_brief(args):
     root, label = args.run_dir, args.label
@@ -868,7 +937,7 @@ def cmd_brief(args):
         map_path = os.path.join(rd(root, label), "mapping.json")
         mapping = load(map_path)
         if not mapping:
-            mapping = random.choice([{"A": "kept", "B": "new"}, {"A": "new", "B": "kept"}])
+            mapping = mapping_for(label)
             dump(map_path, mapping)
 
         src_for = {"kept": os.path.join(root, "shots", args.compare), "new": os.path.join(root, "shots", label)}
@@ -886,15 +955,16 @@ def cmd_brief(args):
         open(out, "w", encoding="utf-8").write(body)
         copied = False if no_clip else _clip_copy(body)
         print(f"prompt   : {out}" + ("  [copied to clipboard]" if copied else ""))
-        print(f"folder A : {os.path.abspath(dir_a)}/   (blind randomized, resized <=1100px)")
-        print(f"folder B : {os.path.abspath(dir_b)}/   (blind randomized, resized <=1100px)")
+        print(f"folder A : {os.path.abspath(dir_a)}/   (blind, sides alternated per round, resized <=1100px)")
+        print(f"folder B : {os.path.abspath(dir_b)}/   (blind, sides alternated per round, resized <=1100px)")
         print(f"then     : {nxt('finish', root, f'{label} --compare --clip')}")
     else:
         template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "score.md"), encoding="utf-8").read()
         os.makedirs(rd(root, label), exist_ok=True)
         if cfg.get("missing") or not cfg.get("criteria"):
             print("WARNING: no criteria on record, so the rubric in this prompt is empty.", file=sys.stderr)
-        _prepare_upload_dir(os.path.join(root, "shots", label), upload_root)
+        src_label = getattr(args, "shots_label", None) or label
+        _prepare_upload_dir(os.path.join(root, "shots", src_label), upload_root)
         out = os.path.join(rd(root, label), "prompt.md")
         body = (template
                 .replace("{{SCREEN}}", cfg.get("screen", "the screen"))
@@ -974,7 +1044,7 @@ def _call_vision_api(provider, prompt_text, image_entries, model=None, api_url=N
         die(f"unknown --api provider '{provider}'; use gemini, openai, or openrouter")
 
 
-# ---------- save / noise / diff ----------
+# ---------- save / diff ----------
 
 def extract_json(text):
     blocks = re.findall(r"```json\s*(.*?)```", text, re.S) or re.findall(r"```\s*(\{.*?\})\s*```", text, re.S)
@@ -1044,15 +1114,27 @@ def cmd_save(args):
                  {"complete": False, "reason": "; ".join(problems), "saved": now()})
             print("PENDING: " + "; ".join(problems))
             sys.exit(PENDING)
+        regressions = doc.get("regressions") or []
+        bad_reg = [r for r in regressions
+                   if not isinstance(r, dict)
+                   or r.get("worse_in") not in ("A", "B")
+                   or not str(r.get("evidence") or "").strip()
+                   or not str(r.get("what") or "").strip()]
+        if bad_reg:
+            dump(os.path.join(rd(root, label), "compare-verdict.json"),
+                 {"complete": False, "reason": "regression missing evidence", "saved": now()})
+            print("PENDING: regression missing evidence \u2014 re-ask with the same images")
+            sys.exit(PENDING)
         mapping = load(os.path.join(rd(root, label), "mapping.json")) or {"A": "kept", "B": "new"}
         side = mapping["A"] if better["overall"] == "A" else mapping["B"] if better["overall"] == "B" else "same"
         verdict = {
             "complete": True, "kind": "compare", "against": args.compare,
             "criteria": criteria, "better": better, "better_overall": side,
-            "mapping": mapping, "why": doc.get("why", ""), "regressions": doc.get("regressions", []),
+            "mapping": mapping, "why": doc.get("why", ""), "regressions": regressions,
             "saved": now(),
         }
         dump(os.path.join(rd(root, label), "compare-verdict.json"), verdict)
+        record_pick(root, label, better["overall"])
         print(f"blind pick: {side} (A was {mapping['A']}, B was {mapping['B']})")
         if doc.get("regressions"):
             for r in doc["regressions"]:
@@ -1087,63 +1169,123 @@ def complete(root, label, kind="score"):
     return v
 
 
-def cmd_noise(args):
-    a, b = complete(args.run_dir, "0"), complete(args.run_dir, "0b")
-    if not a or not b:
-        die("baseline not complete: need rounds 0 and 0b saved", PENDING)
-    worst = 0
-    for key in a["scores"]:
-        delta = abs(b["scores"][key] - a["scores"][key])
-        worst = max(worst, delta)
-        if delta:
-            print(f"{key}: {a['scores'][key]} -> {b['scores'][key]}")
-    print(f"measured noise: {worst} point(s)")
-    print(f"use --noise {max(worst, 1)} (a floor of 1 is applied: one reviewer agrees with itself)")
-    dump(os.path.join(args.run_dir, "noise.json"), {"measured": worst, "used": max(worst, 1)})
-
-
 def cmd_diff(args):
-    fast = bool(getattr(args, "fast", False))
-    compare = complete(args.run_dir, args.new, "compare")
-    pick = compare.get("better_overall") if compare else None
+    root = args.run_dir
+    compare = complete(root, args.new, "compare")
+    if not compare:
+        die(f"round {args.new} has no finished blind comparison: decision pending", PENDING)
+    better = compare.get("better") or {}
+    mapping = compare.get("mapping") or {"A": "new", "B": "kept"}
+    new_letter = "A" if mapping.get("A") == "new" else "B"
+    pick = better.get("overall")
+    regressions = compare.get("regressions") or []
+    for r in regressions:
+        print(f"regression worse in {r.get('worse_in')}: {r.get('evidence')} - {r.get('what')}")
+    blocking = [r for r in regressions if r.get("worse_in") == new_letter]
+    print(f"blind pick: {pick} (the new capture is folder {new_letter})")
 
-    if fast:
-        print(f"mode: fast (blind A/B only, no score pass)")
-        print(f"blind pick: {pick or 'not run'}")
-        if pick == "new":
-            print("PASS: reviewer prefers the new capture (fast mode) -> keep")
-            return
-        if pick == "same":
-            print("FAIL: reviewer saw no difference -> revert")
-        else:
-            print("FAIL: reviewer preferred the kept version or no comparison saved -> revert")
-        sys.exit(1)
-
-    old, new = complete(args.run_dir, args.kept), complete(args.run_dir, args.new)
-    if not old or not new or "scores" not in old or "scores" not in new:
-        die(f"round {args.kept if not old else args.new} is incomplete: decision pending", PENDING)
-    noise = args.noise
-    if noise is None:
-        noise = (load(os.path.join(args.run_dir, "noise.json")) or {}).get("used", 1)
-    fell = []
-    for key, value in new["scores"].items():
-        delta = value - old["scores"][key]
-        mark = "+" if delta > 0 else ""
-        print(f"{key}: {old['scores'][key]} -> {value} ({mark}{delta})")
-        if delta < -noise:
-            fell.append(f"{key} {mark}{delta}")
-    print(f"blind pick: {pick or 'not run'}")
-    if fell:
-        print(f"FAIL: fell beyond noise ({noise}): {', '.join(fell)} -> revert")
-        sys.exit(1)
-    if pick == "new":
-        print(f"PASS: reviewer prefers the new capture and no score fell beyond noise ({noise}) -> keep")
-        return
+    # A contested round gets one skeptic pass; every other outcome decides now.
     if pick == "same":
-        print("FAIL: reviewer saw no difference -> revert (a neutral round is not an improvement)")
+        _skeptic_next(root, args.new, "same", None)
+        return
+    if pick == new_letter and len(blocking) == 1:
+        r = blocking[0]
+        _skeptic_next(root, args.new, "single-regression",
+                      f"{r.get('worse_in')}: {r.get('evidence')} - {r.get('what')}")
+        return
+    if pick == new_letter and not blocking:
+        print("PASS: reviewer picked the new capture and named no regression in it -> keep")
+        return
+    if blocking:
+        print(f"FAIL: a named regression is in the new capture ({new_letter}) -> revert")
     else:
-        print("FAIL: reviewer preferred the kept version or no comparison saved -> revert")
+        print("FAIL: reviewer picked the kept capture -> revert")
     sys.exit(1)
+
+
+def _skeptic_next(root, label, case, regression_text):
+    """Write the skeptic brief and print the one follow-up command."""
+    template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "skeptic.md"),
+                    encoding="utf-8").read()
+    cfg = config_for(root)
+    if case == "same":
+        question = ("You compared these captures of the same screen and called them equivalent. "
+                    "Look harder: is there a concrete difference that matters to a real user? "
+                    "Name it with evidence, or reply `nothing concrete` (leave `confirmed` empty).")
+    else:
+        question = ("You named one regression in the newer capture: " + (regression_text or "") +
+                    ". Confirm it with evidence, or retract it and say precisely why.")
+    body = (template.replace("{{SCREEN}}", cfg.get("screen", "the screen"))
+            .replace("{{QUESTION}}", question))
+    out = os.path.join(rd(root, label), "skeptic-prompt.md")
+    open(out, "w", encoding="utf-8").write(body)
+    compare = load(os.path.join(rd(root, label), "compare-verdict.json")) or {}
+    compare["skeptic_pending"] = True
+    dump(os.path.join(rd(root, label), "compare-verdict.json"), compare)
+    print(f"skeptic prompt: {out}")
+    for folder in ("A", "B"):
+        print(f"folder {folder} : {os.path.abspath(os.path.join(root, 'upload', label, folder))}/")
+    print(f"then: {nxt('finish', root, f'{label} --skeptic reply-{label}s.txt')}")
+
+
+def cmd_skeptic(root, label, reply_path):
+    compare = complete(root, label, "compare")
+    if not compare:
+        die(f"round {label} has no finished blind comparison to follow up", PENDING)
+    better = compare.get("better") or {}
+    mapping = compare.get("mapping") or {"A": "new", "B": "kept"}
+    new_letter = "A" if mapping.get("A") == "new" else "B"
+    pick = better.get("overall")
+    blocking = [r for r in (compare.get("regressions") or []) if r.get("worse_in") == new_letter]
+    case = "same" if pick == "same" else "single-regression"
+
+    text = _clip_paste() if reply_path == "__CLIP__" else open(reply_path, encoding="utf-8").read()
+    open(os.path.join(rd(root, label), "skeptic-reply.txt"), "w", encoding="utf-8").write(text)
+    doc = extract_json(text)
+    if doc is None:
+        dump(os.path.join(rd(root, label), "skeptic-verdict.json"),
+             {"complete": False, "reason": "no parseable JSON block in the skeptic reply", "saved": now()})
+        print("PENDING: the skeptic reply had no JSON block. Ask for the template's Output block verbatim.")
+        sys.exit(PENDING)
+    confirmed = [c for c in (doc.get("confirmed") or []) if isinstance(c, dict)]
+    retracted = [r for r in (doc.get("retracted") or []) if isinstance(r, dict)]
+    bad = ([c for c in confirmed if not str(c.get("evidence") or "").strip() or not str(c.get("what") or "").strip()]
+           + [r for r in retracted if not str(r.get("evidence") or "").strip() or not str(r.get("why") or "").strip()])
+    if bad:
+        dump(os.path.join(rd(root, label), "skeptic-verdict.json"),
+             {"complete": False, "reason": "skeptic evidence missing", "saved": now()})
+        print("PENDING: skeptic evidence missing \u2014 re-ask with the same images")
+        sys.exit(PENDING)
+
+    dump(os.path.join(rd(root, label), "skeptic-verdict.json"),
+         {"complete": True, "case": case, "confirmed": confirmed, "retracted": retracted,
+          "notes": doc.get("notes", ""), "saved": now()})
+
+    if case == "same":
+        if confirmed:
+            print("revert: the skeptic confirmed a regression in the newer capture")
+            for c in confirmed:
+                print(f"  - {c.get('evidence')}: {c.get('what')}")
+        else:
+            print("clean same: the skeptic named nothing concrete -> revert (tie rule)")
+        decision = "reverted"
+    elif confirmed:
+        print("revert: the skeptic confirmed the named regression")
+        for c in confirmed:
+            print(f"  - {c.get('evidence')}: {c.get('what')}")
+        decision = "reverted"
+    else:
+        print("keep: the skeptic retracted the only regression; the pick for the new capture stands")
+        for r in retracted:
+            print(f"  - retracted {r.get('evidence')}: {r.get('why')}")
+        decision = "kept"
+
+    compare["skeptic"] = {"case": case, "confirmed": confirmed, "retracted": retracted,
+                          "notes": doc.get("notes", "")}
+    compare["decision"] = decision
+    compare.pop("skeptic_pending", None)
+    dump(os.path.join(rd(root, label), "compare-verdict.json"), compare)
+    sys.exit(0 if decision == "kept" else 1)
 
 
 # ---------- orchestration (start / finish / next) ----------
@@ -1199,8 +1341,18 @@ def cmd_start(args):
         cmd_plan(argparse.Namespace(run_dir=root, screen=args.screen, criteria=args.criteria,
                                     rounds=args.rounds, themes=args.themes))
         print()
-    label = args.label or pick_label(root)
-    if args.golden:
+    label = str(args.label or pick_label(root))
+    is_final = label == "final"
+    is_baseline = label in ("0", "review")
+
+    if not is_final:
+        cmd_lint(argparse.Namespace(run_dir=root, path=getattr(args, "lint_path", None) or "lib",
+                                    strict=bool(getattr(args, "strict", False))))
+        print()
+
+    if is_final:
+        print("--final: reusing the last kept captures; no new capture")
+    elif args.golden:
         print(f"--golden: using the images already in {os.path.join(root, 'shots', label)}/")
     else:
         cmd_shots(argparse.Namespace(
@@ -1209,18 +1361,30 @@ def cmd_start(args):
         ))
     print()
 
-    if args.fast:
+    no_clip = args.no_clip or bool(args.api)
+
+    if not is_final and not is_baseline:
+        # Rounds >= 1: one blind comparison against the last kept round. No score pass.
         kept = args.kept or last_kept(root, exclude=label)
         if not kept or kept == label:
-            die("fast mode needs a previous kept round to compare against; run a normal baseline first")
-        cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=args.no_clip or bool(args.api)))
+            die(f"round {label} needs a kept round to compare against; run the baseline first")
+        if phantom_guard(root, label, kept):
+            sys.exit(PENDING)
+        cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=no_clip))
         if args.api:
-            _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True, noise=None)
+            _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True)
             return
-        print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare --clip --fast')}"))
+        print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare --clip')}"))
         return
 
-    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None, no_clip=args.no_clip or bool(args.api)))
+    # Baseline (round 0) or final: a single score pass. The final pass reuses the last kept captures.
+    shots_label = None
+    if is_final:
+        shots_label = args.kept or last_kept(root, exclude=label)
+        if not shots_label:
+            die("--final needs a kept round; run at least one judged round first")
+    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None, no_clip=no_clip,
+                                 shots_label=shots_label))
     if args.api:
         prompt_path = os.path.join(rd(root, label), "prompt.md")
         prompt_text = open(prompt_path, encoding="utf-8").read()
@@ -1231,7 +1395,7 @@ def cmd_start(args):
         open(reply_file, "w", encoding="utf-8").write(reply_text)
         cmd_finish(argparse.Namespace(
             run_dir=root, label=label, reply=reply_file, compare=None, clip=False,
-            kept=args.kept, noise=None, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
+            kept=args.kept, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
             no_clip=True,
         ))
         return
@@ -1239,7 +1403,7 @@ def cmd_start(args):
     print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --clip')}"))
 
 
-def _run_api_compare(root, label, kept, provider, model, api_url, fast=False, noise=None):
+def _run_api_compare(root, label, kept, provider, model, api_url, fast=False):
     prompt_path = os.path.join(rd(root, label), "prompt-compare.md")
     prompt_text = open(prompt_path, encoding="utf-8").read()
     imgs = []
@@ -1252,7 +1416,7 @@ def _run_api_compare(root, label, kept, provider, model, api_url, fast=False, no
     open(reply_file, "w", encoding="utf-8").write(reply_text)
     cmd_save(argparse.Namespace(run_dir=root, label=label, reply=reply_file, compare=kept, clip=False))
     print()
-    cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, noise=noise, fast=fast))
+    cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, fast=fast))
 
 
 def cmd_finish(args):
@@ -1260,6 +1424,10 @@ def cmd_finish(args):
     use_clip = bool(getattr(args, "clip", False))
     fast = bool(getattr(args, "fast", False))
     is_compare = args.compare is not None
+
+    if getattr(args, "skeptic", None):
+        cmd_skeptic(root, label, args.skeptic)
+        return
 
     if is_compare:
         kept = args.kept or last_kept(root, exclude=label)
@@ -1270,7 +1438,7 @@ def cmd_finish(args):
             die("give the compare reply file or pass --clip: hc finish <round> --compare --clip")
         cmd_save(argparse.Namespace(run_dir=root, label=label, reply=comp_reply, compare=kept, clip=use_clip and not comp_reply))
         print()
-        cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, noise=args.noise, fast=fast))
+        cmd_diff(argparse.Namespace(run_dir=root, kept=kept, new=label, fast=fast))
         return
 
     if args.reply or use_clip:
@@ -1279,25 +1447,15 @@ def cmd_finish(args):
     else:
         die("give the reply file or pass --clip: hc finish <round> --clip")
 
-    if label == "0b":
-        cmd_noise(argparse.Namespace(run_dir=root))
-        print(f"\nnext: {nxt('start', root)}     # after you change the design")
+    if label == "final":
+        print(f"final score stored: {os.path.join(rd(root, label), 'verdict.json')}")
+        print(f"next: {nxt('status', root)}     # then write the final report")
         return
     if label in ("0", "review"):
-        print(f"next: {nxt('start', root, '--label 0b')}   # same images, second pass: measures noise")
+        print(f"next: {nxt('start', root)}     # change the design, then capture round 1")
         return
-
-    kept = args.kept or last_kept(root, exclude=label)
-    if not kept or kept == label:
-        print(f"next: {nxt('start', root)}     # no kept round to compare against yet")
-        return
-
-    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=getattr(args, "no_clip", False) or bool(getattr(args, "api", None))))
-    if getattr(args, "api", None):
-        _run_api_compare(root, label, kept, args.api, getattr(args, "api_model", None),
-                         getattr(args, "api_url", None), fast=False, noise=args.noise)
-        return
-    print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare --clip')}"))
+    # Rounds >= 1 are decided with --compare; a plain score reply is not part of the loop.
+    print(f"next: {nxt('start', root)}")
 
 
 def cmd_next(args):
@@ -1307,16 +1465,25 @@ def cmd_next(args):
         return
     rounds = os.path.join(root, "rounds")
     labels = os.listdir(rounds) if os.path.isdir(rounds) else []
-    pending = [d for d in sorted(labels)
-               if load(os.path.join(rounds, d, "verdict.json"), {}).get("complete") is False]
+    pending = []
+    for d in sorted(labels):
+        v = load(os.path.join(rounds, d, "verdict.json"), {})
+        c = load(os.path.join(rounds, d, "compare-verdict.json"), {})
+        if v.get("complete") is False or c.get("complete") is False:
+            pending.append(d)
     if pending:
-        print(nxt("finish", root, f"{pending[0]} --clip") + "   # the last reply was missing or refused")
+        d = pending[0]
+        if load(os.path.join(rounds, d, "compare-verdict.json")):
+            print(nxt("finish", root, f"{d} --compare --clip") + "   # the last compare reply was missing or refused")
+        else:
+            print(nxt("finish", root, f"{d} --clip") + "   # the last reply was missing or refused")
         return
+    for d in sorted(labels):
+        if load(os.path.join(rounds, d, "compare-verdict.json"), {}).get("skeptic_pending"):
+            print(nxt("finish", root, f"{d} --skeptic reply-{d}s.txt") + "   # contested round: skeptic follow-up")
+            return
     if "0" not in labels or not load(os.path.join(rounds, "0", "verdict.json"), {}).get("complete"):
         print(nxt("start", root))
-        return
-    if "0b" not in labels or not load(os.path.join(rounds, "0b", "verdict.json"), {}).get("complete"):
-        print(nxt("start", root, "--label 0b"))
         return
     label = pick_label(root)
     if not os.path.isdir(os.path.join(root, "shots", label)):
@@ -1384,6 +1551,81 @@ def cmd_preflight(args):
         sys.exit(1)
 
 
+# ---------- free design lint (0 tokens) ----------
+
+LINT_WHITELIST = re.compile(r"theme|typography|text_theme", re.I)
+LINT_RAW_FONT = re.compile(r"fontSize:\s*\d")
+LINT_HEX = re.compile(r"Color\(0x")
+LINT_NAMED = re.compile(r"Colors\.[a-z]")
+LINT_SIZE = re.compile(r"\b(height|width):\s*(\d{1,2})(\.\d+)?\b")
+LINT_TOUCH = re.compile(r"\b(Button|IconButton|InkWell|GestureDetector|ListTile)\b")
+LINT_TEXT_SCALE = re.compile(r"textScalerOf|TextScaler|textScaleFactor")
+
+
+def _dart_files(path):
+    if os.path.isfile(path) and path.endswith(".dart"):
+        return [path]
+    found = []
+    if os.path.isdir(path):
+        for dp, _, files in os.walk(path):
+            for f in sorted(files):
+                if f.endswith(".dart") and not f.endswith((".g.dart", ".freezed.dart")):
+                    found.append(os.path.join(dp, f))
+    return found
+
+
+def cmd_lint(args):
+    root = args.run_dir
+    path = getattr(args, "path", None) or "lib"
+    files = _dart_files(path)
+    findings = []
+    text_scale_found = False
+    for fp in files:
+        text = open(fp, encoding="utf-8", errors="ignore").read()
+        lines = text.splitlines()
+        text_scale_found = text_scale_found or bool(LINT_TEXT_SCALE.search(text))
+        whitelisted = bool(LINT_WHITELIST.search(fp))
+        for i, line in enumerate(lines, 1):
+            if line.strip().startswith("//"):
+                continue
+            if not whitelisted and LINT_RAW_FONT.search(line):
+                findings.append((fp, i, "raw-fontsize", "suspect",
+                                 "Raw fontSize; use the Material 3 textTheme tokens."))
+            if not whitelisted and (LINT_HEX.search(line) or LINT_NAMED.search(line)):
+                findings.append((fp, i, "hardcoded-color", "suspect",
+                                 "Hard-coded Color; use Theme.of(context).colorScheme."))
+            m = LINT_SIZE.search(line)
+            if m and float(m.group(2)) < 48:
+                near = LINT_TOUCH.search("".join(lines[max(0, i - 4):i + 3]))
+                level = "suspect" if near else "info"
+                findings.append((fp, i, "touch-target", level,
+                                 f"{m.group(1)} {m.group(2)} < 48dp"
+                                 + (" on an interactive control." if near else ".")))
+    if files and not text_scale_found:
+        findings.append((path, 0, "text-scale", "warning",
+                         "no text-scale handling found; test at textScaler 1.3"))
+
+    suspects = [f for f in findings if f[3] == "suspect"]
+    info = [f for f in findings if f[3] == "info"]
+    if findings:
+        print(f"lint: {len(files)} dart file(s), {len(suspects)} suspect(s), {len(info)} info")
+        for fp, lineno, check, level, msg in findings:
+            where = f"{fp}:{lineno}" if lineno else fp
+            print(f"  [{level:<7}] {check:<15} {where}")
+            print(f"            {msg}")
+    else:
+        print(f"lint OK: checked {len(files)} dart file(s), no suspects.")
+
+    dump(os.path.join(root, "lint.json"), {
+        "path": path, "files": len(files), "suspects": len(suspects),
+        "findings": [{"file": fp, "line": lineno, "check": check, "level": level, "message": msg}
+                     for fp, lineno, check, level, msg in findings],
+        "saved": now(),
+    })
+    if getattr(args, "strict", False) and suspects:
+        die(f"lint --strict: {len(suspects)} suspect(s); fix them before capturing", 1)
+
+
 # ---------- reporting views (logs + compare-html with Diff Heatmap) ----------
 
 def round_rows(root):
@@ -1407,7 +1649,12 @@ def state_of(row):
     if row["score"] and row["score"].get("complete") is False:
         return "pending"
     if row["compare"] and row["compare"].get("complete"):
-        pick = row["compare"].get("better_overall")
+        c = row["compare"]
+        if c.get("skeptic_pending"):
+            return "pending"
+        if c.get("decision"):
+            return c["decision"]
+        pick = c.get("better_overall")
         return {"new": "kept", "kept": "reverted", "same": "reverted"}.get(pick, pick or "?")
     if row["score"] and row["score"].get("complete"):
         return "scored"
@@ -1430,7 +1677,6 @@ def cmd_logs(args):
         return
     criteria = cfg.get("criteria") or next(
         (r["score"]["criteria"] for r in rows if r["score"] and r["score"].get("criteria")), [])
-    noise = (load(os.path.join(root, "noise.json")) or {}).get("used")
 
     head = ["round", "state"] + criteria + ["overall", "pick"]
     widths = [max(len(h), 6) for h in head]
@@ -1459,9 +1705,10 @@ def cmd_logs(args):
         print(line(cells))
         if scores and not is_repeat:
             previous = {k: v for k, v in scores.items() if isinstance(v, int)}
-    if noise:
-        print(f"\nnoise used: {noise} point(s)")
     print(f"budget: {cfg.get('rounds')} rounds")
+    warn = bias_warning(root)
+    if warn:
+        print(warn)
     verbose = not args.round
     print()
     for r in rows:
@@ -1479,6 +1726,10 @@ def cmd_logs(args):
             print(f"           fix:   {f.get('fix','')}")
         for reg in comp.get("regressions", []):
             print(f"  [regression in {reg.get('worse_in')}] {reg.get('evidence')}: {reg.get('what')}")
+        sk = comp.get("skeptic")
+        if sk:
+            print(f"  skeptic ({sk.get('case')}): {len(sk.get('confirmed') or [])} confirmed, "
+                  f"{len(sk.get('retracted') or [])} retracted")
     open_round = None
     for r in rows:
         if state_of(r) in ("kept", "scored") and r["score"] and r["score"].get("findings"):
@@ -1539,9 +1790,9 @@ def cmd_compare_html(args):
     parts.append(f"<div class='meta'>state <span class='pill {state}'>{state}</span>")
     if kept:
         parts.append(f" · compared against round {kept}")
-    noise = (load(os.path.join(root, "noise.json")) or {}).get("used")
-    if noise:
-        parts.append(f" · noise {noise}")
+    warning = bias_warning(root)
+    if warning:
+        parts.append(f" · <span style='color:#ffb4b4'>{warning}</span>")
     parts.append("</div>")
 
     if score.get("scores") and prev and prev.get("score"):
@@ -1656,6 +1907,11 @@ def cmd_locate(args):
 
 
 def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     p = argparse.ArgumentParser(prog="hillclimb")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1682,10 +1938,8 @@ def main():
     s.add_argument("--compare"); s.add_argument("--clip", action="store_true")
     s.set_defaults(fn=cmd_save)
 
-    s = sub.add_parser("noise"); s.add_argument("run_dir"); s.set_defaults(fn=cmd_noise)
-
     s = sub.add_parser("diff"); s.add_argument("run_dir"); s.add_argument("kept"); s.add_argument("new")
-    s.add_argument("--noise", type=int); s.add_argument("--fast", action="store_true")
+    s.add_argument("--fast", action="store_true")
     s.set_defaults(fn=cmd_diff)
 
     s = sub.add_parser("start"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
@@ -1696,6 +1950,8 @@ def main():
     s.add_argument("--fast", action="store_true", help="blind A/B compare only (skip scoring pass)")
     s.add_argument("--kept", help="kept round to compare against in --fast mode")
     s.add_argument("--no-clip", action="store_true", help="do not copy prompt to clipboard")
+    s.add_argument("--lint-path", help="path the free design lint scans (default: lib)")
+    s.add_argument("--strict", action="store_true", help="abort before capture while lint finds a suspect")
     s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="optional automated vision API call")
     s.add_argument("--api-model"); s.add_argument("--api-url")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
@@ -1706,7 +1962,8 @@ def main():
     s.add_argument("--clip", action="store_true", help="read reviewer reply directly from clipboard")
     s.add_argument("--compare", nargs="?", const="__CLIP__", metavar="REPLY",
                    help="blind-comparison reply file (or omit filename when using --clip)")
-    s.add_argument("--kept"); s.add_argument("--noise", type=int)
+    s.add_argument("--skeptic", metavar="REPLY", help="skeptic follow-up reply for a contested round")
+    s.add_argument("--kept")
     s.add_argument("--fast", action="store_true", help="decide on blind A/B only (no score check)")
     s.add_argument("--no-clip", action="store_true")
     s.add_argument("--api", choices=["gemini", "openai", "openrouter"])
@@ -1720,6 +1977,11 @@ def main():
     s = sub.add_parser("preflight"); s.add_argument("target", help="Dart file or directory to inspect")
     s.add_argument("--strict", action="store_true", help="exit 1 if any warning is found")
     s.set_defaults(fn=cmd_preflight)
+
+    s = sub.add_parser("lint"); s.add_argument("run_dir")
+    s.add_argument("--path", help="dart file or directory to scan (default: lib)")
+    s.add_argument("--strict", action="store_true", help="exit 1 if any suspect is found")
+    s.set_defaults(fn=cmd_lint)
 
     s = sub.add_parser("next"); s.add_argument("run_dir"); s.set_defaults(fn=cmd_next)
     s = sub.add_parser("logs"); s.add_argument("run_dir"); s.add_argument("--round"); s.set_defaults(fn=cmd_logs)

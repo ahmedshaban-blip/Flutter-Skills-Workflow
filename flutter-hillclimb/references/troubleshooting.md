@@ -11,6 +11,9 @@ The reply was missing a piece, so nothing was decided. Nothing was lost and noth
 | `score "x" is not a whole number 0-10` | Ask for whole numbers (7, not 7.5). |
 | `a finding has no evidence` | Ask it to say which image and where. |
 | `labels must be A, B or same` | The compare reply used words. Re-ask for the template's block. |
+| `regression missing evidence — re-ask with the same images` | A regression entry was missing `worse_in`, `evidence`, or `what`. Nothing was decided and nothing was repaired for you. Re-ask with the same images and the Output block verbatim. |
+| `the skeptic reply had no JSON block` | Re-ask the skeptic chat for the Output block verbatim, save the new reply, run the same `--skeptic` command again. |
+| `skeptic evidence missing — re-ask with the same images` | A `confirmed`/`retracted` entry was missing `evidence`, `what`, or `why`. Nothing was decided. Re-ask with the same images. |
 
 The fixed command to retry is the one `hillclimb next <run-dir>` prints.
 
@@ -28,8 +31,7 @@ The fixed command to retry is the one `hillclimb next <run-dir>` prints.
 
 | Symptom | Cause |
 | --- | --- |
-| Every round scores about the same and never moves | The criteria are too vague, or the reviewer cannot see the defect. Sharpen the criteria definitions, or make one change per round instead of five. |
+| Every round picks `same` and never moves | The criteria are too vague, or the reviewer cannot see the defect. Sharpen the criteria definitions, or make one change per round instead of five. |
 | Two rounds in a row reverted | The rule stops the climb here on purpose. Report what lost and why, propose a different approach, wait for the user. |
-| Reviewer picks the new version but a score fell | Revert: the pick and the numbers disagree. That disagreement is the signal. |
 | Reviewer answers `same` every time | Either the change is invisible or the captures differ in something other than the design (device, theme, content). Check the images before blaming the reviewer. |
 | You want to change criteria mid-climb | Do not. Start a fresh run directory: earlier rounds are no longer comparable. |

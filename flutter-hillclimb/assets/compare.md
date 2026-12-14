@@ -2,13 +2,15 @@ Two captures of the same screen of a mobile app are attached, in folders `A` and
 
 Screen: {{SCREEN}}
 
-## What to decide
+## Step 1 - name every regression first
 
-For each criterion say which capture is better: `A`, `B`, or `same`. Then say which is better **overall** for the person using the app. Answer `same` when you cannot name a concrete difference that matters to a real user.
+Before any preference, list every **regression** you can name: something that works in one capture and is broken or worse in the other. For each one give the folder it is **worse in** (`worse_in`: `A` or `B`), `evidence` (which folder, and where in the image), and `what` is worse. If you can name none, your `regressions` array is empty (`[]`). Do not put a preference here - only breakage.
+
+## Step 2 - only then, the pick
+
+For each criterion say which capture is better: `A`, `B`, or `same`. Then say which is better **overall** for the person using the app. Answer `same` only when you cannot name a concrete difference that matters to a real user.
 
 {{CRITERIA}}
-
-Name every **regression**: something that works in one capture and is broken or worse in the other. Say which folder and where.
 
 ## Settled decisions
 
@@ -17,14 +19,14 @@ A difference that only follows one of these is not a reason to prefer either cap
 
 ## Output
 
-End with exactly one fenced json block and nothing after it:
+Write the `regressions` array before the `better` object as you compose your reply. End with exactly one fenced json block and nothing after it:
 
 ```json
 {
-  "better": { "<criterion>": "A | B | same", "overall": "A | B | same" },
-  "why": "one or two sentences",
   "regressions": [
-    { "worse_in": "A | B", "evidence": "folder and where", "what": "what is worse" }
-  ]
+    { "worse_in": "A | B", "evidence": "which folder and where in the image", "what": "what is worse" }
+  ],
+  "better": { "<criterion>": "A | B | same", "overall": "A | B | same" },
+  "why": "one or two sentences"
 }
 ```

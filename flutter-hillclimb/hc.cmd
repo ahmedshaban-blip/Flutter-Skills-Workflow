@@ -32,13 +32,15 @@ usage() {
 hc - Flutter UI hillclimb
 
   hc preflight <dart-path> [--strict]              0-token static Flutter UI check
+  hc lint [--path lib] [--strict]                  free design lint (0 tokens), writes lint.json
   hc start [--scroll N] [--stitch] [--themes ...]  capture, resize, write prompt & copy to clipboard
   hc start --screen "Checkout" --criteria "clarity,layout,spacing" --themes light,dark   (first time)
-  hc start --label 0b                              second pass on the same images (measures noise)
-  hc start --fast                                  blind A/B compare only (skip scoring pass)
+  hc start --label final                           final score, reusing the last kept captures
+  hc start --fast                                  blind A/B compare only (rounds >= 1 are compare-only)
   hc start --api gemini                            optional automated vision API call
-  hc finish <round> --clip | <reply>               save a scoring reply
+  hc finish 0 <reply>                              the baseline score
   hc finish <round> --compare --clip [--fast]      save the blind comparison -> keep or revert
+  hc finish <round> --skeptic <reply>              contested round: one skeptic follow-up, then keep or revert
   hc settle "<decision>" | --list | --clear        manage settled design decisions
   hc next | hc status | hc logs                    track progress & open findings
   hc html [round] [--kept N] [--embed] [--open]    before/after + diff heatmap in browser
@@ -72,6 +74,9 @@ case "$verb" in
     ;;
   preflight)
     exec "$PY" "$script" preflight "$@"
+    ;;
+  lint)
+    exec "$PY" "$script" lint "$RUN" "$@"
     ;;
   html)
     # hc html [round] [--kept N] [--embed] [--open]

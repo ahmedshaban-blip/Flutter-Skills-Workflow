@@ -31,9 +31,11 @@ hc - Flutter UI hillclimb
 
   hc start                      capture, write the prompt, print the next command
   hc start --screen "Checkout" --criteria "clarity,layout,spacing"    (first time only)
-  hc start --label 0b           second pass on the same images (measures noise)
-  hc finish <round> <reply>     save a scoring reply
+  hc start --label final        final score, reusing the last kept captures
+  hc lint [--path lib] [--strict]   free design lint before capturing (0 tokens)
+  hc finish 0 <reply>           the baseline score
   hc finish <round> --compare <reply>   save the blind comparison -> keep or revert
+  hc finish <round> --skeptic <reply>   contested round: one skeptic follow-up, then keep or revert
   hc next                       the one command that comes next
   hc status                     where the climb stands
   hc use <dir>                  switch run dir (remembered)
@@ -60,6 +62,9 @@ case "$verb" in
     mkdir -p .hillclimb
     printf '%s\n' "$1" > "$state"
     echo "run dir: $1"
+    ;;
+  lint)
+    exec "$PY" "$script" lint "$RUN" "$@"
     ;;
   start|finish|next|status|logs)
     exec "$PY" "$script" "$verb" "$RUN" "$@"

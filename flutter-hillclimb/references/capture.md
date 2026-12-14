@@ -77,6 +77,13 @@ testWidgets('settings/baseline', (tester) async {
 
 Update the golden with `flutter test --update-goldens`. Caveat: goldens capture widgets only — no status bar, no system dialogs, and they hide nothing but also show nothing about the real shell. Good for tight iteration, weaker evidence for the reviewer than a real device shot.
 
+## Golden test diff
+
+If the project keeps golden tests, run them without `--update-goldens` and keep the `failures/` diff images. That
+pixel diff is objective, zero-token evidence of what changed and where. Use it before a reviewer pass to confirm
+the change landed - and to catch a phantom round, where the screen was captured twice with nothing actually
+different. The script refuses a phantom round (`PHANTOM`) instead of spending a judge call on it.
+
 ## Before judging a round
 
 - Same device type as the kept round. Mixing emulator and phone changes density and aspect ratio, and the reviewer will score the frame instead of the design.
