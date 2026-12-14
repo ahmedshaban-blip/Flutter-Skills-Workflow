@@ -89,6 +89,12 @@ $H status "$run"                      # where the climb stands
 Do not ask the user to choose criteria keys per round, edit JSON, or assemble paths. The only questions
 they answer are the ones at setup, and the only manual step per pass is carrying the reply back.
 
+Optional automation: `--api gemini|openai|openrouter` dispatches the brief to a vision API (keys from
+`GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`) and saves the reply itself. The brief is
+still the script's, and the reply still passes the same tally and validation — nothing the orchestrator
+writes reaches the judge. The judge must not share the builder's model family: set `HILLCLIMB_ORCHESTRATOR`
+(e.g. `gemini`, `codex`, `claude-code`) and the script refuses a judge from the same family.
+
 **Keep** only if the reviewer picked the new capture in the blind comparison **and** named no regression in it.
 A regression in the new capture is a hard block regardless of the pick. `same` counts as revert, a tie counts as revert.
 **Revert** otherwise, never patch a losing change forward.

@@ -981,12 +981,29 @@ def cmd_brief(args):
 
 # ---------- optional --api reviewer (stdlib only) ----------
 
+# Model families, so the script can refuse a judge that shares the builder's model.
+ORCH_FAMILY = {
+    "gemini": "google", "antigravity": "google", "agy": "google",
+    "openai": "openai", "codex": "openai", "chatgpt": "openai",
+    "claude": "anthropic", "claude-code": "anthropic", "opus": "anthropic", "sonnet": "anthropic",
+}
+
+
 def _call_vision_api(provider, prompt_text, image_entries, model=None, api_url=None):
     """Call Gemini or OpenAI-compatible Vision API using stdlib urllib only.
 
     image_entries: list of (label_text, file_path)
     """
     provider = provider.lower()
+    orch = os.environ.get("HILLCLIMB_ORCHESTRATOR", "").strip().lower()
+    if orch and ORCH_FAMILY.get(orch) == ORCH_FAMILY.get(provider):
+        die(f"--api {provider} refused: HILLCLIMB_ORCHESTRATOR={orch} means the judge would share "
+            "the builder's model family, which is the bias this skill exists to prevent. "
+            "Pick a judge from a different maker, or unset HILLCLIMB_ORCHESTRATOR if that is wrong.")
+    if provider == "gemini" and not orch:
+        print("note: --api gemini - if the orchestrator agent is Gemini (e.g. Antigravity), this judge "
+              "shares the builder's model; prefer --api openai/openrouter, or set "
+              "HILLCLIMB_ORCHESTRATOR=gemini to make the script enforce it.")
     if provider == "gemini":
         key = os.environ.get("GEMINI_API_KEY")
         if not key:
@@ -1332,7 +1349,7 @@ ACTION = """
 
 def cmd_start(args):
     root = args.run_dir
-    if not args.golden and not shutil.which("adb"):
+    if args.label != "final" and not args.golden and not shutil.which("adb"):
         die("adb is not on PATH, so there is nothing to capture from. Install platform-tools, "
             "or capture with golden tests and pass --golden (see references/capture.md).")
     if not os.path.exists(os.path.join(root, "config.json")):

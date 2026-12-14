@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 import zlib
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -479,6 +479,52 @@ class M7Skeptic(Fixture):
         self.assertEqual(code, 0, out)
         self.assertIn("keep", out.lower())
         self.assertFalse(self.exists("rounds", "1", "skeptic-prompt.md"))
+
+
+# ---------- M-api: the judge never shares the builder's model family ----------
+
+class ApiGuard(unittest.TestCase):
+    def _with_orch(self, value):
+        old = os.environ.get("HILLCLIMB_ORCHESTRATOR")
+        os.environ["HILLCLIMB_ORCHESTRATOR"] = value
+        return old
+
+    def _restore(self, old):
+        if old is None:
+            os.environ.pop("HILLCLIMB_ORCHESTRATOR", None)
+        else:
+            os.environ["HILLCLIMB_ORCHESTRATOR"] = old
+
+    def test_gemini_refused_when_orchestrator_is_gemini(self):
+        old = self._with_orch("gemini")
+        try:
+            with self.assertRaises(SystemExit):
+                hc._call_vision_api("gemini", "p", [])
+        finally:
+            self._restore(old)
+
+    def test_openai_refused_when_orchestrator_is_codex(self):
+        old = self._with_orch("codex")
+        try:
+            with self.assertRaises(SystemExit):
+                hc._call_vision_api("openai", "p", [])
+        finally:
+            self._restore(old)
+
+    def test_openai_allowed_when_orchestrator_is_gemini(self):
+        old = self._with_orch("gemini")
+        try:
+            # Different family: the guard must not fire. No key set, so the call
+            # stops at the key check instead of the family guard - exit 2 either
+            # way, but the refusal message must be absent (die() writes stderr).
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                with self.assertRaises(SystemExit):
+                    hc._call_vision_api("openai", "p", [])
+            self.assertNotIn("refused", err.getvalue())
+            self.assertIn("OPENAI_API_KEY", err.getvalue())
+        finally:
+            self._restore(old)
 
 
 # ---------- entry point ----------
