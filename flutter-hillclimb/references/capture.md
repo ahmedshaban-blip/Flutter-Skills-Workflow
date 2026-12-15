@@ -7,9 +7,9 @@ Same content, same theme, same font scale, same device type in every round. Writ
 | Situation | Use |
 | --- | --- |
 | App is running on an Android emulator or phone | `adb` screencap (below) |
-| Interactive BottomSheets, Dialogs, or inline cards inside the screen | `hc discover` + `hc state add` (below) |
-| iOS simulator | `xcrun simctl io booted screenshot` |
-| Need pixel-identical shots, no device at all | `flutter test` with `matchesGoldenFile` |
+| Interactive BottomSheets, Dialogs, or inline cards (Android) | `hc discover` + `hc state add` (below) |
+| Interactive BottomSheets / Dialogs on iOS or CI without a device | `flutter test` with `tester.tap()` + `matchesGoldenFile` + `hc start --golden` |
+| iOS simulator (static screens) | `xcrun simctl io booted screenshot` |
 | Want both phones side by side in one command | attach two devices and pass `--both` |
 
 `adb` and `simctl` capture the **whole screen**, so anything the OS draws (status bar, gesture bar, a debug banner) is in the image. That is usually fine — but keep it consistent, and remove the debug banner first:
@@ -27,12 +27,15 @@ hc discover                                           # lists clickable Flutter 
 hc state add "filter-sheet" --pick 1 --reset back     # taps element #1, captures light/dark, presses BACK
 hc state add "details-card" --tap "Details" --reset tap_again   # taps again to collapse an inline card
 hc state add "done-tab" --tap "Completed" --reset "tap:Active"  # switches back to default tab
+hc state add "terms-sheet" --tap "Terms" --scroll-before 1 --reset back  # scrolls down 1 viewport first
 hc state list                                         # inspect registered states
 ```
 
 In Flutter, text labels and `Tooltip`s map to `content-desc`, and `Semantics(identifier: '...')` maps to `resource-id`. For unlabeled icon buttons (`IconButton` without `tooltip`), `hc discover` records normalized coordinates (`--tap-rel X,Y`) as a resolution-independent fallback.
 
-During blind comparison rounds (`Rounds >= 1`), `hc start` automatically stages only the captures that changed relative to the kept round to save vision tokens (pass `--all-states` to include unchanged states).
+If a continuous animation (`CircularProgressIndicator` / `Shimmer`) blocks `uiautomator dump` from reaching idle state, either pause the animation / use a static fixture, or register the state directly with `--tap-rel X,Y` (which does not call `uiautomator`).
+
+During blind comparison rounds (`Rounds >= 1`), `hc start` automatically stages only the captures that changed relative to the kept round **plus** the base `screen.png` of any changed theme so the judge keeps full theme/typography context (pass `--strict-delta` for changed images only, or `--all-states` to include every state).
 
 ## Android: emulator or real phone
 
@@ -61,6 +64,8 @@ xcrun simctl io booted screenshot shot.png
 xcrun simctl ui booted appearance dark     # or light
 ```
 
+Note on interactive states on iOS Simulator: `xcrun simctl` does not provide a native UI tap or accessibility-tree dump CLI. To automate `BottomSheet` / `Dialog` captures on macOS/iOS without third-party tools, use Flutter widget/golden tests (`tester.tap(...)` + `matchesGoldenFile(...)`) and pass `--golden` to `hc start`.
+
 ## Set the states you will screenshot
 
 Use a fixed launch for each state so every round matches. Three cheap options:
@@ -77,7 +82,7 @@ Also pin what changes layout: font scale (`adb shell settings put system font_sc
 
 ## Flutter without a device
 
-Widget tests can render and save PNGs, which makes the whole climb device-free:
+Widget tests can render and save PNGs, which makes the whole climb device-free (and works identically for interactive `BottomSheet` / `Dialog` states via `tester.tap()`):
 
 ```dart
 testWidgets('settings/baseline', (tester) async {

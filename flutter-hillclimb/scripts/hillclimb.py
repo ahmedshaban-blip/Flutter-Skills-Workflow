@@ -3,11 +3,11 @@
 
 Subcommands
   plan         <run-dir> [--screen NAME] [--criteria a,b,c] [--rounds 4] [--themes light,dark]
-  discover     <run-dir> [--emu|--device] [--all] [--xml-file PATH]
+  discover     <run-dir> [--emu|--device] [--limit N] [--all] [--xml-file PATH]
   state        <run-dir> <list|add|remove|clear> [...]
   shots        <run-dir> <label> [--both|--emu|--device] [--scroll [N]] [--resume] [--stitch] [--themes ...]
   size         <image> [max-side]                     downscale an image for upload
-  brief        <run-dir> <label> [--compare OLD] [--no-clip] [--all-states]
+  brief        <run-dir> <label> [--compare OLD] [--no-clip] [--strict-delta|--all-states]
   save         <run-dir> <label> [reply] [--compare OLD] [--clip]
   diff         <run-dir> <kept-round> <new-round> [--fast]
   start        <run-dir> [...]                        capture + prompt: round 0 scores, rounds >= 1 blind A/B; --label final reuses the last kept captures
@@ -26,6 +26,7 @@ Exit code 3 means "decision still pending": a reply was missing or refused.
 import argparse
 import base64
 import hashlib
+import html
 import io
 import json
 import os
@@ -44,6 +45,18 @@ CLI = os.environ.get("HILLCLIMB_BIN", "hillclimb")
 # One reviewer agrees with itself on the same images, so the score floor is a constant,
 # never a measured second pass.
 NOISE = 1
+
+
+def _use_color():
+    return hasattr(sys.stdout, "isatty") and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _bold(text):
+    return f"\033[1m{text}\033[0m" if _use_color() else str(text)
+
+
+def _esc(val):
+    return html.escape(str(val if val is not None else ""), quote=True)
 
 
 def nxt(sub, root, rest=""):
@@ -392,8 +405,16 @@ def _parse_uiautomator_xml(xml_text, screen_w=1080, screen_h=2400, include_chrom
 def _adb_dump_ui_xml(target=None):
     remote = "/sdcard/hc_ui_dump.xml"
     dump_res = adb(["shell", "uiautomator", "dump", remote], target)
-    if dump_res.returncode != 0:
+    err = (dump_res.stderr or dump_res.stdout or b"").decode("utf-8", errors="ignore").strip()
+    if dump_res.returncode != 0 or "could not get idle state" in err.lower():
+        # Retry once with --compressed (skips non-important layout nodes)
+        dump_res = adb(["shell", "uiautomator", "dump", "--compressed", remote], target)
         err = (dump_res.stderr or dump_res.stdout or b"").decode("utf-8", errors="ignore").strip()
+    if dump_res.returncode != 0:
+        if "idle" in err.lower():
+            die("uiautomator dump failed (could not get idle state): a continuous animation "
+                "(e.g. CircularProgressIndicator or Shimmer) is blocking UiAutomator. "
+                "Pause the animation / use a static fixture, or register the trigger via --tap-rel X,Y.")
         die(f"uiautomator dump failed: {err or 'ensure screen is unlocked and active'}")
     cat_res = adb(["exec-out", "cat", remote], target)
     adb(["shell", "rm", "-f", remote], target)
@@ -449,8 +470,12 @@ def cmd_discover(args):
         print("discover: 0 interactive elements found on screen.")
         return
 
+    limit = getattr(args, "limit", 25)
+    limit = 25 if limit is None else int(limit)
+    shown = items if (limit <= 0 or len(items) <= limit) else items[:limit]
+
     print(f"discovered {len(items)} interactive element(s) ({w}x{h}) -> {out_path}:\n")
-    for item in items:
+    for item in shown:
         idx = item["index"]
         ttype = item["tap_type"]
         tgt = item["target"]
@@ -461,6 +486,8 @@ def cmd_discover(args):
         else:
             display = f'"{tgt}"  rel=({rx}, {ry})'
         print(f"  #{idx:<2} {tag} {display}")
+    if len(shown) < len(items):
+        print(f"\n  ... showing first {len(shown)} of {len(items)} elements (full list in {out_path}; pass --limit 0 to print all)")
     print("\nTo register a state (e.g. a BottomSheet, Dialog, or expandable card):")
     print(f"  {nxt('state', root, 'add \"<state-name>\" --pick 1 --reset back')}")
 
@@ -494,7 +521,8 @@ def cmd_state(args):
             return
         for idx, st in enumerate(states, 1):
             rel_txt = f" rel={st['tap_rel']}" if st.get("tap_rel") else ""
-            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}  reset={st.get('reset', 'back')}")
+            sc_txt = f" scroll_before={st['scroll_before']}" if st.get("scroll_before") else ""
+            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}{sc_txt}  reset={st.get('reset', 'back')}")
         return
 
     if action == "clear":
@@ -523,6 +551,7 @@ def cmd_state(args):
         if reset not in ("back", "tap_again", "none") and not reset.startswith("tap:"):
             die(f"invalid --reset '{reset}'; use back, tap_again, tap:<target>, or none")
         wait_ms = int(args.wait_ms or 550)
+        scroll_before = max(0, int(getattr(args, "scroll_before", 0) or 0))
 
         tap_type = None
         tap_val = None
@@ -560,6 +589,8 @@ def cmd_state(args):
         }
         if tap_rel is not None:
             entry["tap_rel"] = tap_rel
+        if scroll_before > 0:
+            entry["scroll_before"] = scroll_before
 
         replaced = False
         for i, existing in enumerate(states):
@@ -573,7 +604,8 @@ def cmd_state(args):
         cfg["states"] = states
         dump(cfg_path, cfg)
         verb = "updated" if replaced else "added"
-        print(f"{verb} state '{slug}': tap={tap_type}:{tap_val} reset={reset} wait={wait_ms}ms")
+        sc_note = f" scroll_before={scroll_before}" if scroll_before else ""
+        print(f"{verb} state '{slug}': tap={tap_type}:{tap_val} reset={reset} wait={wait_ms}ms{sc_note}")
         return
 
     die(f"unknown state action '{action}'; use list, add, remove, or clear")
@@ -592,13 +624,13 @@ def _find_node_coords(items, tap_type, target):
     needle_low = needle.lower()
     # Exact match on content-desc or text first
     for e in items:
-        desc = (e.get("content_desc") or "").lower()
+        desc = (e.get("content-desc") or e.get("content_desc") or "").lower()
         txt = (e.get("text") or "").lower()
         if desc == needle_low or txt == needle_low:
             return e["center"]
     # Substring fallback
     for e in items:
-        desc = (e.get("content_desc") or "").lower()
+        desc = (e.get("content-desc") or e.get("content_desc") or "").lower()
         txt = (e.get("text") or "").lower()
         if needle_low in desc or needle_low in txt:
             return e["center"]
@@ -859,17 +891,34 @@ def _slow_drag_down(cx, y_bot, y_top, dur_ms, target):
 
 
 def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, h, base_fp, taken):
-    """Open each configured interactive state (BottomSheet, Dialog, inline widget), capture it, and reset."""
+    """Open each configured interactive state (BottomSheet, Dialog, inline widget), capture it, and reset.
+
+    Supports `scroll_before` (N swipes down before tapping, unwound after reset) for below-the-fold triggers.
+    """
     if not states:
         return
-    xml_cache = [None]
+    top_xml_cache = [None]
+    cx, y_bot, y_top = w // 2, int(h * 0.78), int(h * 0.20)
+
     for st in states:
         slug = _slugify(st.get("name"))
-        coords = _resolve_state_tap(st, target, w, h, xml_cache)
+        scroll_before = max(0, int(st.get("scroll_before") or 0))
+        if scroll_before > 0:
+            for _ in range(scroll_before):
+                _slow_drag_down(cx, y_bot, y_top, 1000, target)
+            local_cache = [None]
+            coords = _resolve_state_tap(st, target, w, h, local_cache)
+        else:
+            coords = _resolve_state_tap(st, target, w, h, top_xml_cache)
+
         if not coords:
             print(f"WARNING: {state_key} state '{slug}': could not find target '{st.get('tap')}', skipping",
                   file=sys.stderr)
+            for _ in range(scroll_before):
+                adb(["shell", "input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "400"], target)
+                time.sleep(0.45)
             continue
+
         tx, ty = coords
         wait_s = max(0.15, int(st.get("wait_ms") or 550) / 1000.0)
         adb(["shell", "input", "tap", str(tx), str(ty)], target)
@@ -897,6 +946,10 @@ def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, 
             if r_coords:
                 adb(["shell", "input", "tap", str(r_coords[0]), str(r_coords[1])], target)
                 time.sleep(0.45)
+
+        for _ in range(scroll_before):
+            adb(["shell", "input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "400"], target)
+            time.sleep(0.45)
 
         if base_fp and reset != "none":
             after_fp = _content_fingerprint(_adb_screencap(target))
@@ -1310,20 +1363,24 @@ def bias_warning(root):
     return None
 
 
-# ---------- brief (blind A/B + delta token filter + auto upload resize + clipboard) ----------
+# ---------- brief (blind A/B + delta token filter with base theme context + auto upload resize + clipboard) ----------
 
 def _file_content_fingerprint(path):
     with open(path, "rb") as fh:
         return _content_fingerprint(fh.read())
 
 
-def _select_delta_rels(kept_dir, new_dir):
-    """Return (selected_rels, total_count, skipped_count) keeping only changed captures when multi-image."""
+def _select_delta_rels(kept_dir, new_dir, keep_base=True):
+    """Return (selected_rels, total_count, changed_count, base_ctx_count, skipped_count).
+
+    When `keep_base=True` and only secondary state(s) changed in a theme, also includes that theme's
+    base `screen.png` so the LLM judge can still verify overall theme and typography consistency.
+    """
     new_map = {rel.replace("\\", "/"): full for rel, full in _collect_images(new_dir)}
     old_map = {rel.replace("\\", "/"): full for rel, full in _collect_images(kept_dir)}
     all_rels = sorted(new_map.keys())
     if len(all_rels) <= 1 or not old_map:
-        return all_rels, len(all_rels), 0
+        return all_rels, len(all_rels), len(all_rels), 0, 0
 
     changed = []
     for rel in all_rels:
@@ -1333,8 +1390,19 @@ def _select_delta_rels(kept_dir, new_dir):
             changed.append(rel)
 
     if 0 < len(changed) < len(all_rels):
-        return changed, len(all_rels), len(all_rels) - len(changed)
-    return all_rels, len(all_rels), 0
+        base_ctx = []
+        if keep_base:
+            changed_set = set(changed)
+            for rel in changed:
+                parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+                base_rel = f"{parent}/screen.png" if parent else "screen.png"
+                if base_rel in new_map and base_rel not in changed_set and base_rel not in base_ctx:
+                    base_ctx.append(base_rel)
+        selected = sorted(set(changed) | set(base_ctx))
+        skipped = len(all_rels) - len(selected)
+        if skipped > 0:
+            return selected, len(all_rels), len(changed), len(base_ctx), skipped
+    return all_rels, len(all_rels), len(changed), 0, 0
 
 
 def cmd_brief(args):
@@ -1342,6 +1410,7 @@ def cmd_brief(args):
     cfg = config_for(root)
     no_clip = bool(getattr(args, "no_clip", False))
     all_states = bool(getattr(args, "all_states", False))
+    strict_delta = bool(getattr(args, "strict_delta", False))
     themes = cfg.get("themes") or list(DEFAULT_THEMES)
     upload_root = os.path.join(root, "upload", label)
 
@@ -1362,9 +1431,13 @@ def cmd_brief(args):
         new_shots = os.path.join(root, "shots", label)
         only_rels = None
         skipped_count = 0
+        changed_count = 0
+        base_ctx_count = 0
         total_count = len(_collect_images(new_shots))
         if not all_states:
-            selected_rels, total_count, skipped_count = _select_delta_rels(kept_shots, new_shots)
+            selected_rels, total_count, changed_count, base_ctx_count, skipped_count = _select_delta_rels(
+                kept_shots, new_shots, keep_base=not strict_delta,
+            )
             if skipped_count > 0:
                 only_rels = selected_rels
 
@@ -1376,6 +1449,8 @@ def cmd_brief(args):
 
         mapping_meta = dict(mapping)
         mapping_meta["staged_count"] = total_count - skipped_count
+        mapping_meta["changed_count"] = changed_count if skipped_count > 0 else total_count
+        mapping_meta["base_context_count"] = base_ctx_count
         mapping_meta["skipped_unchanged"] = skipped_count
         dump(map_path, mapping_meta)
 
@@ -1389,8 +1464,10 @@ def cmd_brief(args):
         copied = False if no_clip else _clip_copy(body)
         print(f"prompt   : {out}" + ("  [copied to clipboard]" if copied else ""))
         if skipped_count > 0:
-            print(f"delta    : staged {total_count - skipped_count}/{total_count} changed capture(s) "
-                  f"(skipped {skipped_count} unchanged state(s); pass --all-states to include all)")
+            ctx_note = f" + {base_ctx_count} base context" if base_ctx_count else ""
+            print(f"delta    : staged {total_count - skipped_count}/{total_count} capture(s) "
+                  f"({changed_count} changed{ctx_note}; skipped {skipped_count} unchanged; "
+                  f"pass --strict-delta or --all-states to override)")
         print(f"folder A : {os.path.abspath(dir_a)}/   (blind, sides alternated per round, resized <=1100px)")
         print(f"folder B : {os.path.abspath(dir_b)}/   (blind, sides alternated per round, resized <=1100px)")
         print(f"then     : {nxt('finish', root, f'{label} --compare --clip')}")
@@ -1686,8 +1763,6 @@ def cmd_skeptic(root, label, reply_path):
     if not compare:
         die(f"round {label} has no finished blind comparison to follow up", PENDING)
     better = compare.get("better") or {}
-    mapping = compare.get("mapping") or {"A": "new", "B": "kept"}
-    new_letter = "A" if mapping.get("A") == "new" else "B"
     pick = better.get("overall")
     case = "same" if pick == "same" else "single-regression"
 
@@ -1779,14 +1854,14 @@ def last_kept(root, exclude=None):
     return max(done, key=int) if done else None
 
 
-ACTION = """
-\033[1m--- ACTION REQUIRED from you (one step) ---\033[0m
- 1. Open a NEW chat in another model window (a different model, not this agent).
- 2. Attach the resized images from the folder above, and paste (already on your clipboard!).
- 3. Copy its reply, then run:
-
-    \033[1m{cmd}\033[0m
-"""
+def _format_action(cmd):
+    return (
+        f"\n{_bold('--- ACTION REQUIRED from you (one step) ---')}\n"
+        " 1. Open a NEW chat in another model window (a different model, not this agent).\n"
+        " 2. Attach the resized images from the folder above, and paste (already on your clipboard!).\n"
+        " 3. Copy its reply, then run:\n\n"
+        f"    {_bold(cmd)}\n"
+    )
 
 
 def cmd_start(args):
@@ -1823,6 +1898,7 @@ def cmd_start(args):
 
     no_clip = args.no_clip or bool(args.api)
     all_states = bool(getattr(args, "all_states", False))
+    strict_delta = bool(getattr(args, "strict_delta", False))
 
     if not is_final and not is_baseline:
         # Rounds >= 1: one blind comparison against the last kept round. No score pass.
@@ -1831,11 +1907,14 @@ def cmd_start(args):
             die(f"round {label} needs a kept round to compare against; run the baseline first")
         if phantom_guard(root, label, kept):
             sys.exit(PENDING)
-        cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=no_clip, all_states=all_states))
+        cmd_brief(argparse.Namespace(
+            run_dir=root, label=label, compare=kept, no_clip=no_clip,
+            all_states=all_states, strict_delta=strict_delta,
+        ))
         if args.api:
             _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True)
             return
-        print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --compare --clip')}"))
+        print(_format_action(f"{nxt('finish', root, f'{label} --compare --clip')}"))
         return
 
     # Baseline (round 0) or final: a single score pass. The final pass reuses the last kept captures.
@@ -1844,8 +1923,10 @@ def cmd_start(args):
         shots_label = args.kept or last_kept(root, exclude=label)
         if not shots_label:
             die("--final needs a kept round; run at least one judged round first")
-    cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None, no_clip=no_clip,
-                                 shots_label=shots_label, all_states=all_states))
+    cmd_brief(argparse.Namespace(
+        run_dir=root, label=label, compare=None, no_clip=no_clip,
+        shots_label=shots_label, all_states=all_states, strict_delta=strict_delta,
+    ))
     if args.api:
         prompt_path = os.path.join(rd(root, label), "prompt.md")
         prompt_text = open(prompt_path, encoding="utf-8").read()
@@ -1857,11 +1938,11 @@ def cmd_start(args):
         cmd_finish(argparse.Namespace(
             run_dir=root, label=label, reply=reply_file, compare=None, clip=False,
             kept=args.kept, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
-            no_clip=True, all_states=all_states,
+            no_clip=True, all_states=all_states, strict_delta=strict_delta,
         ))
         return
 
-    print(ACTION.format(cmd=f"{nxt('finish', root, f'{label} --clip')}"))
+    print(_format_action(f"{nxt('finish', root, f'{label} --clip')}"))
 
 
 def _run_api_compare(root, label, kept, provider, model, api_url, fast=False):
@@ -2019,6 +2100,7 @@ LINT_RAW_FONT = re.compile(r"fontSize:\s*\d")
 LINT_HEX = re.compile(r"Color\(0x")
 LINT_NAMED = re.compile(r"Colors\.[a-z]")
 LINT_SIZE = re.compile(r"\b(height|width):\s*(\d{1,2})(\.\d+)?\b")
+LINT_SPACER_SIZEDBOX = re.compile(r"\b(?:const\s+)?SizedBox\s*\(\s*(?:height|width)\s*:\s*\d+(?:\.\d+)?\s*,?\s*\)")
 LINT_TOUCH = re.compile(r"\b(Button|IconButton|InkWell|GestureDetector|ListTile)\b")
 LINT_TEXT_SCALE = re.compile(r"textScalerOf|TextScaler|textScaleFactor")
 
@@ -2055,6 +2137,9 @@ def cmd_lint(args):
             if not whitelisted and (LINT_HEX.search(line) or LINT_NAMED.search(line)):
                 findings.append((fp, i, "hardcoded-color", "suspect",
                                  "Hard-coded Color; use Theme.of(context).colorScheme."))
+            # Ignore 1D layout spacers like `const SizedBox(height: 12)`
+            if LINT_SPACER_SIZEDBOX.search(line):
+                continue
             m = LINT_SIZE.search(line)
             if m and float(m.group(2)) < 48:
                 near = LINT_TOUCH.search("".join(lines[max(0, i - 4):i + 3]))
@@ -2180,7 +2265,7 @@ def cmd_logs(args):
     print()
     for r in rows:
         if verbose:
-            print(f"\n\033[1mround {r['label']}\033[0m  ({state_of(r)})")
+            print(f"\n{_bold('round ' + str(r['label']))}  ({state_of(r)})")
         s = r["score"] or {}
         if s.get("verdict"):
             print(f'  "{s["verdict"]}"')
@@ -2204,7 +2289,7 @@ def cmd_logs(args):
     if open_round and not args.round:
         findings = open_round["score"]["findings"]
         if findings:
-            print(f"\n\033[1mstill open after round {open_round['label']}\033[0m: {len(findings)} finding(s)")
+            print(f"\n{_bold('still open after round ' + str(open_round['label']))}: {len(findings)} finding(s)")
 
 
 CSS = """
@@ -2311,16 +2396,16 @@ def cmd_compare_html(args):
     pairs = sorted(set(new_imgs) | set(old_imgs))
     has_diff = bool(kept) and _has_pillow()
 
-    parts = [f"<!doctype html><meta charset='utf-8'><title>{title_text}</title><style>{CSS}</style>"]
-    parts.append(f"<h1>{title_text}</h1>")
+    parts = [f"<!doctype html><meta charset='utf-8'><title>{_esc(title_text)}</title><style>{CSS}</style>"]
+    parts.append(f"<h1>{_esc(title_text)}</h1>")
     state = "summary" if is_summary else state_of(target_row)
     pill_cls = "kept" if is_summary else state
-    parts.append(f"<div class='meta'>mode <span class='pill {pill_cls}'>{state}</span>")
+    parts.append(f"<div class='meta'>mode <span class='pill {_esc(pill_cls)}'>{_esc(state)}</span>")
     if kept:
-        parts.append(f" · baseline/kept: <b>round {kept}</b> vs candidate: <b>round {target_label}</b>")
+        parts.append(f" · baseline/kept: <b>round {_esc(kept)}</b> vs candidate: <b>round {_esc(target_label)}</b>")
     warning = bias_warning(root)
     if warning:
-        parts.append(f" · <span style='color:#ffb4b4'>{warning}</span>")
+        parts.append(f" · <span style='color:#ffb4b4'>{_esc(warning)}</span>")
     parts.append("</div>")
 
     # Score comparison table: Baseline (0) vs Final (if available) or Target round score
@@ -2329,7 +2414,7 @@ def cmd_compare_html(args):
     if base_score_doc and base_score_doc.get("scores") and final_score_doc and final_score_doc.get("scores"):
         right_hdr = "final score" if (is_summary and "final" in rows) else f"round {target_label}"
         left_hdr = "round 0 (baseline)" if is_summary else f"round {kept}"
-        parts.append(f"<h2>Scores</h2><table><tr><th>criterion</th><th>{left_hdr}</th><th>{right_hdr}</th><th>change</th></tr>")
+        parts.append(f"<h2>Scores</h2><table><tr><th>criterion</th><th>{_esc(left_hdr)}</th><th>{_esc(right_hdr)}</th><th>change</th></tr>")
         for key in (final_score_doc.get("criteria") or cfg.get("criteria") or []) + ["overall"]:
             a = (base_score_doc.get("scores") or {}).get(key)
             b = (final_score_doc.get("scores") or {}).get(key)
@@ -2338,7 +2423,7 @@ def cmd_compare_html(args):
             d = b - a
             cls = "kept" if d > 0 else ("reverted" if d < 0 else "")
             mark = f"<span class='pill {cls}'>{'+' if d > 0 else ''}{d}</span>" if d else "0"
-            parts.append(f"<tr><td>{key}</td><td>{a}</td><td>{b}</td><td>{mark}</td></tr>")
+            parts.append(f"<tr><td>{_esc(key)}</td><td>{_esc(a)}</td><td>{_esc(b)}</td><td>{mark}</td></tr>")
         parts.append("</table>")
 
     # Full Progression Timeline (always in summary mode, or when --all-rounds is passed)
@@ -2360,11 +2445,11 @@ def cmd_compare_html(args):
             sk_txt = f"{sk.get('case')}: {len(sk.get('confirmed') or [])} confirmed, {len(sk.get('retracted') or [])} retracted" if sk else "-"
             reason = r_comp.get("why") or r_score.get("verdict") or "-"
             parts.append(
-                f"<tr><td><b>{r_lbl}</b></td>"
-                f"<td><span class='pill {r_state}'>{r_state}</span></td>"
-                f"<td>{pick_txt}</td>"
-                f"<td>{sk_txt}</td>"
-                f"<td>{reason}</td></tr>"
+                f"<tr><td><b>{_esc(r_lbl)}</b></td>"
+                f"<td><span class='pill {_esc(r_state)}'>{_esc(r_state)}</span></td>"
+                f"<td>{_esc(pick_txt)}</td>"
+                f"<td>{_esc(sk_txt)}</td>"
+                f"<td>{_esc(reason)}</td></tr>"
             )
         parts.append("</table>")
 
@@ -2378,14 +2463,14 @@ def cmd_compare_html(args):
     parts.append("<h2>Captures (Base Screen &amp; Interactive States)</h2>")
     for rel in pairs:
         theme_name, kind_name = _format_capture_title(rel)
-        parts.append(f"<h3><span class='badge-state'>{theme_name}</span> &nbsp;{kind_name} <span class='where'>({rel})</span></h3>")
+        parts.append(f"<h3><span class='badge-state'>{_esc(theme_name)}</span> &nbsp;{_esc(kind_name)} <span class='where'>({_esc(rel)})</span></h3>")
         parts.append(f"<div class='{grid_cls}'>")
         for lbl, store in ((f"round {kept}" if kept else "kept", old_imgs), (f"round {target_label}", new_imgs)):
             if rel in store:
-                parts.append(f"<figure><figcaption><span>{lbl}</span><span>{kind_name}</span></figcaption>"
-                             f"<img src='{img_src(store[rel])}' alt='{lbl} {rel}'></figure>")
+                parts.append(f"<figure><figcaption><span>{_esc(lbl)}</span><span>{_esc(kind_name)}</span></figcaption>"
+                             f"<img src='{_esc(img_src(store[rel]))}' alt='{_esc(lbl)} {_esc(rel)}'></figure>")
             else:
-                parts.append(f"<figure><figcaption><span>{lbl}</span><span>{kind_name}</span></figcaption>"
+                parts.append(f"<figure><figcaption><span>{_esc(lbl)}</span><span>{_esc(kind_name)}</span></figcaption>"
                              f"<div style='padding:40px;text-align:center;color:#8d96a5'>not captured</div></figure>")
         if has_diff:
             if rel in old_imgs and rel in new_imgs:
@@ -2393,7 +2478,7 @@ def cmd_compare_html(args):
                 diff_out = os.path.join(root, ".diff_cache", diff_tag, rel.replace(os.sep, "_").replace("/", "_"))
                 if _make_diff_heatmap(old_imgs[rel], new_imgs[rel], diff_out):
                     parts.append(f"<figure><figcaption><span>diff heatmap</span><span>changed pixels in red</span></figcaption>"
-                                 f"<img src='{img_src(diff_out)}' alt='diff {rel}'></figure>")
+                                 f"<img src='{_esc(img_src(diff_out))}' alt='diff {_esc(rel)}'></figure>")
                 else:
                     parts.append("<figure><figcaption>diff heatmap</figcaption>"
                                  "<div style='padding:40px;text-align:center;color:#8d96a5'>diff unavailable</div></figure>")
@@ -2407,9 +2492,9 @@ def cmd_compare_html(args):
     if score.get("verdict") or comp.get("why"):
         parts.append("<h2>Reviewer Notes</h2>")
         if score.get("verdict"):
-            parts.append(f"<div class='card'><b>Score verdict:</b> {score['verdict']}</div>")
+            parts.append(f"<div class='card'><b>Score verdict:</b> {_esc(score['verdict'])}</div>")
         if comp.get("why"):
-            parts.append(f"<div class='card'><b>Blind pick ({comp.get('better_overall')}):</b> {comp['why']}</div>")
+            parts.append(f"<div class='card'><b>Blind pick ({_esc(comp.get('better_overall'))}):</b> {_esc(comp['why'])}</div>")
 
     findings = sorted(score.get("findings", []), key=lambda f: SEV_ORDER.get(f.get("severity"), 3))
     if findings:
@@ -2417,18 +2502,18 @@ def cmd_compare_html(args):
         for f in findings:
             sev = f.get("severity", "low")
             parts.append("<div class='card'>"
-                         f"<span class='pill {sev}'>{sev}</span> <b>{f.get('criterion','?')}</b><br>"
-                         f"{f.get('defect','')}"
-                         f"<div class='where'>{f.get('evidence','')}</div>"
-                         f"<div class='where'>fix: {f.get('fix','')}</div></div>")
+                         f"<span class='pill {_esc(sev)}'>{_esc(sev)}</span> <b>{_esc(f.get('criterion','?'))}</b><br>"
+                         f"{_esc(f.get('defect',''))}"
+                         f"<div class='where'>{_esc(f.get('evidence',''))}</div>"
+                         f"<div class='where'>fix: {_esc(f.get('fix',''))}</div></div>")
     regs = comp.get("regressions", [])
     if regs:
         parts.append("<h2>Regressions</h2>")
         for r in regs:
             parts.append(f"<div class='card'><span class='pill high'>regression</span> "
-                         f"worse in {r.get('worse_in')}<div class='where'>{r.get('evidence')}: {r.get('what')}</div></div>")
+                         f"worse in {_esc(r.get('worse_in'))}<div class='where'>{_esc(r.get('evidence'))}: {_esc(r.get('what'))}</div></div>")
     if score.get("strengths"):
-        parts.append("<h2>Strengths to Keep</h2><div class='card'>" + "<br>".join(score["strengths"]) + "</div>")
+        parts.append("<h2>Strengths to Keep</h2><div class='card'>" + "<br>".join(_esc(s) for s in score["strengths"]) + "</div>")
 
     parts.append(LIGHTBOX_JS)
     with open(html_path, "w", encoding="utf-8") as fh:
@@ -2487,6 +2572,7 @@ def main():
 
     s = sub.add_parser("discover"); s.add_argument("run_dir")
     s.add_argument("--all", action="store_true", help="include status/navigation bar nodes")
+    s.add_argument("--limit", type=int, default=25, help="max elements to print to stdout (0 = all; full list always saved)")
     s.add_argument("--xml-file", help="parse an existing uiautomator XML file instead of calling adb")
     gd = s.add_mutually_exclusive_group(); gd.add_argument("--emu", action="store_true"); gd.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_discover)
@@ -2499,6 +2585,7 @@ def main():
     s.add_argument("--tap-id", help="Semantics identifier / resource-id")
     s.add_argument("--tap-rel", help="relative screen coordinates X,Y (0.0..1.0) for icon-only buttons")
     s.add_argument("--reset", default="back", help="how to return to base screen: back | tap_again | tap:<label> | none")
+    s.add_argument("--scroll-before", type=int, default=0, help="scroll down N swipes before tapping (for below-the-fold triggers)")
     s.add_argument("--wait-ms", type=int, default=550, help="animation settle delay in ms (default: 550)")
     s.set_defaults(fn=cmd_state)
 
@@ -2516,6 +2603,7 @@ def main():
 
     s = sub.add_parser("brief"); s.add_argument("run_dir"); s.add_argument("label")
     s.add_argument("--compare"); s.add_argument("--no-clip", action="store_true")
+    s.add_argument("--strict-delta", action="store_true", help="upload changed captures only without base screen theme context")
     s.add_argument("--all-states", action="store_true", help="upload all states even if unchanged from kept round")
     s.set_defaults(fn=cmd_brief)
 
@@ -2534,6 +2622,7 @@ def main():
     s.add_argument("--resume", action="store_true"); s.add_argument("--stitch", action="store_true")
     s.add_argument("--fast", action="store_true", help="blind A/B compare only (skip scoring pass)")
     s.add_argument("--kept", help="kept round to compare against")
+    s.add_argument("--strict-delta", action="store_true", help="upload changed captures only without base screen theme context")
     s.add_argument("--all-states", action="store_true", help="upload all states even if unchanged (disables delta token filter)")
     s.add_argument("--no-clip", action="store_true", help="do not copy prompt to clipboard")
     s.add_argument("--lint-path", help="path the free design lint scans (default: lib)")

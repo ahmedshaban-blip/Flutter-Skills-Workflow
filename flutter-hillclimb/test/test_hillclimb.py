@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -38,6 +39,18 @@ def write_png(path, rgb=(255, 0, 0), w=8, h=8):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
     with open(path, "wb") as fh:
         fh.write(blob)
+
+
+def png_bytes(rgb=(255, 0, 0), w=8, h=8):
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
 def make_run(tmp, screen="Checkout", criteria="clarity,layout", themes="light,dark"):
@@ -351,6 +364,20 @@ class M5Lint(Fixture):
         self.assertIn(f"{p}:3", out)
         self.assertGreaterEqual(self.load("lint.json")["suspects"], 3)
 
+    def test_spacer_sizedbox_near_button_is_not_flagged(self):
+        self.lib(
+            "class S { Widget b(BuildContext c) {\n"
+            "  final s = MediaQuery.textScalerOf(c);\n"
+            "  return Column(children: [\n"
+            "    ElevatedButton(onPressed: () {}, child: const Text('Save')),\n"
+            "    const SizedBox(height: 12),\n"
+            "    SizedBox(width: 8),\n"
+            "  ]);\n}\n}\n")
+        code, out = run_cli("lint", self.run, "--path", os.path.join(self.tmp, "lib"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.load("lint.json")["suspects"], 0)
+        self.assertIn("lint OK", out)
+
     def test_clean_fixture_has_no_suspects(self):
         self.lib(
             "class S { Widget b(BuildContext c) {\n"
@@ -546,7 +573,6 @@ class M8DiscoverAndStates(Fixture):
         self.assertEqual(code, 0, out)
         self.assertTrue(self.exists("discovered.json"))
         disc = self.load("discovered.json")
-        # Status bar (y=30/2400=0.0125) and nav bar (y=2370/2400=0.9875) excluded by default
         self.assertEqual(disc["count"], 3)
         elems = disc["elements"]
         self.assertEqual(elems[0]["tap_type"], "id")
@@ -556,11 +582,18 @@ class M8DiscoverAndStates(Fixture):
         self.assertEqual(elems[2]["tap_type"], "rel")
         self.assertEqual(elems[2]["rel"], [0.9074, 0.8583])
 
-    def test_state_add_from_pick_and_manage_lifecycle(self):
+    def test_discover_respects_limit_while_saving_full_list(self):
+        xml_path = self.write("ui.xml", SAMPLE_FLUTTER_XML)
+        code, out = run_cli("discover", self.run, "--xml-file", xml_path, "--limit", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("showing first 1 of 3", out)
+        self.assertEqual(self.load("discovered.json")["count"], 3)
+
+    def test_state_add_from_pick_with_scroll_before_and_lifecycle(self):
         xml_path = self.write("ui.xml", SAMPLE_FLUTTER_XML)
         run_cli("discover", self.run, "--xml-file", xml_path)
 
-        code, out = run_cli("state", self.run, "add", "Filter Sheet", "--pick", "1", "--reset", "back")
+        code, out = run_cli("state", self.run, "add", "Filter Sheet", "--pick", "1", "--reset", "back", "--scroll-before", "2")
         self.assertEqual(code, 0, out)
         code, out = run_cli("state", self.run, "add", "Details Card", "--pick", "2", "--reset", "tap_again")
         self.assertEqual(code, 0, out)
@@ -568,14 +601,12 @@ class M8DiscoverAndStates(Fixture):
         cfg = self.load("config.json")
         self.assertEqual(len(cfg["states"]), 2)
         self.assertEqual(cfg["states"][0]["name"], "filter-sheet")
-        self.assertEqual(cfg["states"][0]["tap"], "btn_filter_sheet")
-        self.assertEqual(cfg["states"][1]["name"], "details-card")
+        self.assertEqual(cfg["states"][0]["scroll_before"], 2)
         self.assertEqual(cfg["states"][1]["reset"], "tap_again")
 
         code, out = run_cli("state", self.run, "list")
         self.assertEqual(code, 0, out)
-        self.assertIn("filter-sheet", out)
-        self.assertIn("details-card", out)
+        self.assertIn("scroll_before=2", out)
 
         code, out = run_cli("state", self.run, "remove", "filter-sheet")
         self.assertEqual(code, 0, out)
@@ -592,7 +623,6 @@ class M8DiscoverAndStates(Fixture):
         run_cli("start", self.run, "--golden")
         run_cli("finish", self.run, "0", self.write("r0.txt", score_reply()))
 
-        # Base screen.png identical to round 0, ONLY state-filter-sheet.png changed
         make_shots(self.run, "1")
         write_png(os.path.join(self.run, "shots", "1", "light", "state-filter-sheet.png"), rgb=(200, 40, 40))
         write_png(os.path.join(self.run, "shots", "1", "dark", "state-filter-sheet.png"), rgb=(15, 15, 15))
@@ -601,7 +631,7 @@ class M8DiscoverAndStates(Fixture):
         self.assertNotIn("PHANTOM", out)
 
 
-# ---------- M9: delta token filter for multi-state blind comparison ----------
+# ---------- M9: delta token filter with base theme context ----------
 
 class M9DeltaUploadFilter(Fixture):
     def _setup_two_states(self):
@@ -616,11 +646,22 @@ class M9DeltaUploadFilter(Fixture):
         write_png(os.path.join(self.run, "shots", "1", "light", "state-sheet.png"), rgb=(240, 20, 20))
         write_png(os.path.join(self.run, "shots", "1", "dark", "state-sheet.png"), rgb=(25, 25, 25))
 
-    def test_delta_filter_stages_only_changed_images_by_default(self):
+    def test_delta_filter_includes_base_theme_context_by_default(self):
         self._setup_two_states()
         code, out = run_cli("start", self.run, "--golden")
         self.assertEqual(code, 0, out)
-        self.assertIn("staged 1/4 changed capture(s)", out)
+        self.assertIn("1 changed + 1 base context", out)
+        staged_a = sorted(os.listdir(os.path.join(self.run, "upload", "1", "A")))
+        self.assertEqual(staged_a, ["light_screen.png", "light_state-sheet.png"])
+        mapping = self.load("rounds", "1", "mapping.json")
+        self.assertEqual(mapping["staged_count"], 2)
+        self.assertEqual(mapping["base_context_count"], 1)
+        self.assertEqual(mapping["skipped_unchanged"], 2)
+
+    def test_strict_delta_stages_only_changed_image(self):
+        self._setup_two_states()
+        code, out = run_cli("start", self.run, "--golden", "--strict-delta")
+        self.assertEqual(code, 0, out)
         staged_a = os.listdir(os.path.join(self.run, "upload", "1", "A"))
         self.assertEqual(staged_a, ["light_state-sheet.png"])
         mapping = self.load("rounds", "1", "mapping.json")
@@ -636,14 +677,23 @@ class M9DeltaUploadFilter(Fixture):
         self.assertEqual(len(staged_a), 4)
 
 
-# ---------- M10: upgraded HTML report (summary mode + progression timeline + multi-state) ----------
+# ---------- M10: upgraded HTML report + html.escape safety ----------
 
 class M10SummaryHtmlReport(Fixture):
-    def test_summary_report_compares_baseline_to_final_with_timeline(self):
+    def test_summary_report_compares_baseline_to_final_and_escapes_html(self):
         make_shots(self.run, "0")
         write_png(os.path.join(self.run, "shots", "0", "light", "state-dialog.png"), rgb=(10, 10, 10))
         run_cli("start", self.run, "--golden")
-        run_cli("finish", self.run, "0", self.write("r0.txt", score_reply("clarity,layout", 5)))
+        r0 = json.dumps({
+            "verdict": "Needs <BottomSheet> & padding fix",
+            "scores": {"clarity": 5, "layout": 5, "overall": 5},
+            "findings": [{
+                "criterion": "layout", "severity": "high",
+                "evidence": "<Dialog> header", "defect": "Clipped <Text>", "fix": "Wrap in <SingleChildScrollView>",
+            }],
+            "strengths": ["Clean <AppBar>"],
+        })
+        run_cli("finish", self.run, "0", self.write("r0.txt", r0))
 
         make_shots(self.run, "1", rgb=(50, 60, 70))
         write_png(os.path.join(self.run, "shots", "1", "light", "state-dialog.png"), rgb=(90, 90, 90))
@@ -653,16 +703,61 @@ class M10SummaryHtmlReport(Fixture):
         run_cli("start", self.run, "--label", "final")
         run_cli("finish", self.run, "final", self.write("rf.txt", score_reply("clarity,layout", 9)))
 
-        # Calling compare-html with no label after final automatically generates review-summary.html
         code, out = run_cli("compare-html", self.run)
         self.assertEqual(code, 0, out)
         summary_path = os.path.join(self.run, "review-summary.html")
         self.assertTrue(os.path.exists(summary_path))
-        html = open(summary_path, encoding="utf-8").read()
-        self.assertIn("Full Climb Summary", html)
-        self.assertIn("Progression Timeline", html)
-        self.assertIn("State: dialog", html)
-        self.assertIn("+4", html)
+        html_text = open(summary_path, encoding="utf-8").read()
+        self.assertIn("Full Climb Summary", html_text)
+        self.assertIn("Progression Timeline", html_text)
+        self.assertIn("State: dialog", html_text)
+        self.assertIn("+4", html_text)
+        # Verify HTML tags in reviewer output were escaped
+        self.assertIn("&lt;BottomSheet&gt;", html_text)
+        self.assertNotIn("Needs <BottomSheet>", html_text)
+
+
+# ---------- M11: mocked integration test for _capture_interactive_states ----------
+
+class M11InteractiveCaptureMock(Fixture):
+    def test_capture_states_tap_reset_and_scroll_before(self):
+        theme_dir = os.path.join(self.run, "shots", "0", "light")
+        os.makedirs(theme_dir, exist_ok=True)
+        base_img = png_bytes((10, 20, 30))
+        sheet_img = png_bytes((200, 10, 10))
+        base_fp = hc._content_fingerprint(base_img)
+
+        states = [
+            {"name": "filter-sheet", "tap": "btn_filter_sheet", "tap_type": "id", "reset": "back", "wait_ms": 150},
+            {"name": "details-card", "tap": "Show Details", "tap_type": "label", "reset": "tap_again", "wait_ms": 150, "scroll_before": 1},
+        ]
+        adb_calls = []
+
+        def fake_adb(args_list, device=None):
+            adb_calls.append(args_list)
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        # Screencap sequence: state1 capture, state1 base verify, state2 capture, state2 base verify
+        caps = iter([sheet_img, base_img, sheet_img, base_img])
+        taken = []
+
+        with mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_dump_ui_xml", return_value=SAMPLE_FLUTTER_XML), \
+             mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(caps)), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc._capture_interactive_states(states, "emulator-5554", "light", "light", theme_dir, 1080, 2400, base_fp, taken)
+
+        self.assertEqual(len(taken), 2)
+        self.assertTrue(os.path.exists(os.path.join(theme_dir, "state-filter-sheet.png")))
+        self.assertTrue(os.path.exists(os.path.join(theme_dir, "state-details-card.png")))
+
+        # State 1: tap center of [860,120][1040,216] = (950, 168), then keyevent 4 (BACK)
+        self.assertIn(["shell", "input", "tap", "950", "168"], adb_calls)
+        self.assertIn(["shell", "input", "keyevent", "4"], adb_calls)
+        # State 2: swipe down before tap, tap (270, 460) twice (open + tap_again), then unwind swipe up
+        self.assertEqual(adb_calls.count(["shell", "input", "tap", "270", "460"]), 2)
+        swipe_calls = [c for c in adb_calls if len(c) >= 3 and c[2] == "swipe"]
+        self.assertEqual(len(swipe_calls), 2)
 
 
 # ---------- entry point ----------

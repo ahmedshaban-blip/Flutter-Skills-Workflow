@@ -36,7 +36,10 @@ If the screen contains interactive elements (a button opening a `BottomSheet`, `
 hc discover                                        # lists clickable Flutter Semantics nodes + relative bounds
 hc state add "filter-sheet" --pick 2 --reset back  # registers state #2; captures light/dark and presses BACK
 hc state add "details-card" --tap "Details" --reset tap_again
+hc state add "footer-sheet" --tap "Terms" --scroll-before 1 --reset back   # for triggers below the fold
 ```
+
+**Interactive state safety:** Before registering a button whose label suggests a mutating or destructive action (e.g. `Delete`, `Logout`, `Submit`), confirm with the user whether it opens a safe confirmation dialog first. If it does, register it with `--reset back` or `--reset "tap:Cancel"` — never automate tapping the destructive confirm action.
 
 Add `.hillclimb/` to `.gitignore`.
 
@@ -47,18 +50,18 @@ Before the first capture, send the reviewer **one** image and ask what it shows.
 Run the script; do not hand-build folders or copy files around. `start` plans (first time only), captures,
 writes the prompt, and prints the single command that comes next.
 
-Preferred: the `hc` wrapper in the skill folder, which knows the python path and the run dir.
+Preferred: the `hc` wrapper in the skill folder, which knows the python path and the run dir (`hc` on macOS/Linux, `hc.cmd` on Windows).
 
 ```sh
 hc preflight lib/features/<screen>/        # 0-token static Flutter UI check before capturing
 hc lint [--path lib] [--strict]            # 0-token design lint; reports before the judge sees anything
-hc discover [--emu|--device]               # 0-token Accessibility XML discovery of interactive widgets
+hc discover [--emu|--device] [--limit 25]  # 0-token Accessibility XML discovery of interactive widgets
 hc state list | add | remove | clear       # register BottomSheet / Dialog / inline UI states
 hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only
 hc start --scroll [N] [--stitch]           # exact 0px-overlap scroll + resized upload/ + auto-copy prompt
 hc start --resume --scroll [N]             # continue scrolling from last saved position
-hc start --all-states                      # upload all states even if unchanged (default skips unchanged states to save tokens)
-hc start --api gemini                      # optional automated vision API (uses GEMINI_API_KEY)
+hc start --strict-delta | --all-states     # override default delta filter (changed states + base screen context)
+hc start --api gemini                      # optional automated vision API (user-chosen; uses GEMINI_API_KEY)
 hc start --label final                     # optional final score, reusing the last kept captures
 hc finish 0 <reply-file>                   # the baseline score (the only per-round score)
 hc finish <round> --compare <reply-file>   # the blind A/B verdict -> keep or revert
@@ -111,8 +114,10 @@ A regression in the new capture is a hard block regardless of the pick. `same` c
 **Revert** otherwise, never patch a losing change forward.
 If separable fixes survive, recapture and judge them once as `<n>r`; if attribution is unclear, revert the round.
 
-To minimize vision tokens when multiple states are configured, `start` / `brief` automatically stages only the
-captures whose content changed relative to the kept round (pass `--all-states` to force uploading every state).
+To minimize vision tokens without losing theme context when multiple states are configured, `start` / `brief`
+automatically stages only the captures that changed relative to the kept round **plus** the base `screen.png`
+of any theme where a secondary state changed (so the judge can verify overall theme consistency). Pass
+`--strict-delta` for strictly changed images only, or `--all-states` to upload every state.
 
 The blind comparison alternates sides so position cannot carry a preference: odd rounds stage the new capture
 as `A` and the kept one as `B`; even rounds do the reverse. The reviewer is never told which is newer. `hc logs`
