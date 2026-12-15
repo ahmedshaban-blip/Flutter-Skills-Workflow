@@ -1,6 +1,6 @@
 # Reports
 
-Always say: **one reviewer** (name the model and window), and which device the shots came from. Never present one opinion as consensus, and never fill in a missing number.
+Always say: **one reviewer** (name the model and window), and which device the screenshots came from (e.g. `emulator-5554`, `Pixel 7`, or `golden test`). One review is one opinion, not consensus — never fill in a score when a reply is missing.
 
 ## Baseline
 
@@ -27,7 +27,7 @@ Say plainly that the round lost, which commits were reverted, and why — quotin
 
 ## Final
 
-Baseline versus the final score, per criterion, with the reviewer's sentence for each. Then: fixes that stuck, findings you declined and why, the behavior checks you ran and what you could not check, and the single most worthwhile next step.
+Baseline versus the final score, per criterion, with the reviewer's sentence for each. Generate `review-summary.html` via `hc html --open` (which automatically compares `round 0` against the last kept build, renders the full progression timeline across every round, and groups the base screen and all interactive states with diff heatmaps). Then: fixes that stuck, findings you declined and why, the behavior checks you ran and what you could not check, and the single most worthwhile next step.
 
 ## Skeptic follow-up
 
@@ -40,6 +40,6 @@ A contested round - the pick was `same`, or the pick was the new capture with ex
 
 ## Never
 
-- a score you invented, averaged or inferred;
-- "the design is now much better" without the reviewer's sentence and the numbers;
-- a comparison across different devices or content without flagging that the evidence changed.
+- invent, average, infer or repair a score;
+- claim improvement without the reviewer's numbers and verdict;
+- compare shots taken with different content, theme, font scale or device without flagging the change in evidence.

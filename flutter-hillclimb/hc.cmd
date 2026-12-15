@@ -2,9 +2,11 @@
 # hc - short wrapper for hillclimb.py. No python path, no run-dir repetition.
 #
 #   hc preflight lib/features/checkout/         0-token static Flutter UI check
-#   hc start [--scroll N] [--stitch] [--themes light,dark] [--fast] [--api gemini]
+#   hc discover [--emu|--device]                discover interactive widgets (0 tokens)
+#   hc state add ...                            register BottomSheet / Dialog / inline states
+#   hc start [--scroll N] [--stitch] [--themes light,dark] [--all-states] [--api gemini]
 #   hc finish 1 --clip                          read reply from clipboard (or pass file)
-#   hc finish 1 --compare --clip [--fast]       blind A/B comparison -> keep or revert
+#   hc finish 1 --compare --clip                blind A/B comparison -> keep or revert
 #   hc settle "Keep 4-tab bottom bar"           record a settled design decision
 #   hc next | hc status | hc logs | hc html
 #   hc use .hillclimb/checkout                  remember a different run dir
@@ -33,17 +35,19 @@ hc - Flutter UI hillclimb
 
   hc preflight <dart-path> [--strict]              0-token static Flutter UI check
   hc lint [--path lib] [--strict]                  free design lint (0 tokens), writes lint.json
+  hc discover [--emu|--device] [--all]             discover interactive widgets via Accessibility XML (0 tokens)
+  hc state list | add | remove | clear             manage BottomSheet / Dialog / inline UI states
   hc start [--scroll N] [--stitch] [--themes ...]  capture, resize, write prompt & copy to clipboard
   hc start --screen "Checkout" --criteria "clarity,layout,spacing" --themes light,dark   (first time)
   hc start --label final                           final score, reusing the last kept captures
-  hc start --fast                                  blind A/B compare only (rounds >= 1 are compare-only)
+  hc start --all-states                            upload all states even if unchanged (disables delta filter)
   hc start --api gemini                            optional automated vision API call
   hc finish 0 <reply>                              the baseline score
-  hc finish <round> --compare --clip [--fast]      save the blind comparison -> keep or revert
+  hc finish <round> --compare --clip               save the blind comparison -> keep or revert
   hc finish <round> --skeptic <reply>              contested round: one skeptic follow-up, then keep or revert
   hc settle "<decision>" | --list | --clear        manage settled design decisions
   hc next | hc status | hc logs                    track progress & open findings
-  hc html [round] [--kept N] [--embed] [--open]    before/after + diff heatmap in browser
+  hc html [round] [--summary] [--embed] [--open]   before/after + diff heatmap (auto-summarizes at end)
   hc use <dir>                                     switch run dir (remembered)
   hc raw <args...>                                 anything else, passed to hillclimb.py
 
@@ -69,39 +73,26 @@ case "$verb" in
     printf '%s\n' "$1" > "$state"
     echo "run dir: $1"
     ;;
-  start|finish|next|status|logs|settle)
+  start|finish|next|status|logs|settle|lint|discover|state)
     exec "$PY" "$script" "$verb" "$RUN" "$@"
     ;;
   preflight)
     exec "$PY" "$script" preflight "$@"
     ;;
-  lint)
-    exec "$PY" "$script" lint "$RUN" "$@"
-    ;;
   html)
-    # hc html [round] [--kept N] [--embed] [--open]
+    # hc html [round] [--kept N] [--summary] [--all-rounds] [--embed] [--open]
     round=""
     case "${1:-}" in
       ""|--*) ;;
       *) round="$1"; shift ;;
     esac
-    if [ -z "$round" ]; then
-      round="$("$PY" - "$RUN" <<'PYX'
-import os, sys
-base = os.path.join(sys.argv[1], "rounds")
-labels = [d for d in (os.listdir(base) if os.path.isdir(base) else [])
-          if d[:1].isdigit() and (
-              os.path.exists(os.path.join(base, d, "verdict.json")) or
-              os.path.exists(os.path.join(base, d, "compare-verdict.json"))
-          )]
-labels.sort(key=lambda s: (int(''.join(c for c in s if c.isdigit()) or 0), s))
-print(labels[-1] if labels else "")
-PYX
-)"
+    if [ -n "$round" ]; then
+      echo "building the review page for round $round"
+      exec "$PY" "$script" compare-html "$RUN" "$round" "$@"
+    else
+      echo "building the review page"
+      exec "$PY" "$script" compare-html "$RUN" "$@"
     fi
-    [ -n "$round" ] || { echo "hc html <round>   (no rounds yet: run hc start)" >&2; exit 2; }
-    echo "building the review page for round $round"
-    exec "$PY" "$script" compare-html "$RUN" "$round" "$@"
     ;;
   raw)
     exec "$PY" "$script" "$@"

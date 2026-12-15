@@ -7,7 +7,7 @@ description: Improve one Flutter screen in reversible rounds, using screenshots 
 
 A small loop, no council, no delegation, no extra model accounts:
 
-1. You capture the screen from the emulator or a real phone.
+1. You capture the screen (plus any configured BottomSheets, Dialogs, or inline interactive states) from the emulator or a real phone.
 2. A **separate chat session** — the user's other model window — sees only the images plus a brief: it scores the screen once at the baseline and, in each later round, makes one blind before/after comparison.
 3. The local script `scripts/hillclimb.py` tallies the reply, compares before/after blindly, gates on named regressions, and prints keep or revert.
 4. You keep the change or revert the commits. Never patch a losing change forward.
@@ -18,7 +18,7 @@ You do the building. You never produce a score.
 
 Ask for these together and wait for the answers before capturing or editing:
 
-- The screen and the route that opens it. Exclusions. The complaint in the user's own words. Languages and target sizes. Which states matter (empty, loading, error, long text, RTL if the app ships Arabic).
+- The screen and the route that opens it. Exclusions. The complaint in the user's own words. Languages and target sizes. Which states matter (empty, loading, error, long text, RTL if the app ships Arabic, plus any BottomSheets, Dialogs, or expandable widgets inside the screen).
 - **Reviewer**: which model and window will judge. Emphasise: a fresh chat per pass, images only, no repository link, no mention of what changed.
 - **Criteria**: propose 3–5 for this screen, each with a one-line meaning of success. Get agreement. Frozen for the whole climb.
 - **Budget**: 4 rounds by default.
@@ -28,6 +28,14 @@ Then:
 ```sh
 run=".hillclimb/<screen>"
 python3 <skill-dir>/scripts/hillclimb.py plan "$run" --screen "<screen>" --criteria "clarity,layout,spacing" --rounds 4
+```
+
+If the screen contains interactive elements (a button opening a `BottomSheet`, `Dialog`, `Dropdown`, `Tab`, or inline card), discover and register them at 0 tokens before the baseline capture:
+
+```sh
+hc discover                                        # lists clickable Flutter Semantics nodes + relative bounds
+hc state add "filter-sheet" --pick 2 --reset back  # registers state #2; captures light/dark and presses BACK
+hc state add "details-card" --tap "Details" --reset tap_again
 ```
 
 Add `.hillclimb/` to `.gitignore`.
@@ -44,10 +52,12 @@ Preferred: the `hc` wrapper in the skill folder, which knows the python path and
 ```sh
 hc preflight lib/features/<screen>/        # 0-token static Flutter UI check before capturing
 hc lint [--path lib] [--strict]            # 0-token design lint; reports before the judge sees anything
+hc discover [--emu|--device]               # 0-token Accessibility XML discovery of interactive widgets
+hc state list | add | remove | clear       # register BottomSheet / Dialog / inline UI states
 hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only
 hc start --scroll [N] [--stitch]           # exact 0px-overlap scroll + resized upload/ + auto-copy prompt
 hc start --resume --scroll [N]             # continue scrolling from last saved position
-hc start --fast                            # (rounds >= 1 are always compare-only, so this is the default)
+hc start --all-states                      # upload all states even if unchanged (default skips unchanged states to save tokens)
 hc start --api gemini                      # optional automated vision API (uses GEMINI_API_KEY)
 hc start --label final                     # optional final score, reusing the last kept captures
 hc finish 0 <reply-file>                   # the baseline score (the only per-round score)
@@ -55,12 +65,13 @@ hc finish <round> --compare <reply-file>   # the blind A/B verdict -> keep or re
 hc finish <round> --skeptic <reply-file>   # contested round: one skeptic follow-up, then keep or revert
 hc settle "<decision>"                     # record a settled design decision so reviewer stops flagging it
 hc next | hc status | hc logs
-hc html [round] [--embed] [--open]         # before / after / diff heatmap in the browser
+hc html [round] [--summary] [--embed] [--open]  # before / after / diff heatmap (auto-summarizes 0 vs final at end)
 ```
 
 Use `hc logs` before reporting a round: it lists each round's state, the blind pick, the named regressions, and
-every finding that is still open. Use `hc html <round>` when showing the user before/after images; `--embed`
-makes one shareable file, `--open` opens it.
+every finding that is still open. Use `hc html` at the end of a climb to generate `review-summary.html` comparing
+the baseline (`round 0`) against the final kept build with the full progression timeline and multi-state gallery;
+pass `hc html <round>` to inspect a single round. `--embed` makes one shareable file, `--open` opens it.
 
 Without the wrapper:
 
@@ -99,6 +110,9 @@ writes reaches the judge. The judge must not share the builder's model family: s
 A regression in the new capture is a hard block regardless of the pick. `same` counts as revert, a tie counts as revert.
 **Revert** otherwise, never patch a losing change forward.
 If separable fixes survive, recapture and judge them once as `<n>r`; if attribution is unclear, revert the round.
+
+To minimize vision tokens when multiple states are configured, `start` / `brief` automatically stages only the
+captures whose content changed relative to the kept round (pass `--all-states` to force uploading every state).
 
 The blind comparison alternates sides so position cannot carry a preference: odd rounds stage the new capture
 as `A` and the kept one as `B`; even rounds do the reverse. The reviewer is never told which is newer. `hc logs`
@@ -140,7 +154,7 @@ Report in [references/reporting.md](references/reporting.md) format: the reviewe
 
 | File | Holds |
 | --- | --- |
-| `scripts/hillclimb.py` | plan, capture, prompt, tally, blind compare, lint, diff. Standard library only. |
+| `scripts/hillclimb.py` | plan, discover, state, capture, prompt, tally, blind compare, lint, diff. Standard library only. |
 | `assets/score.md` | The scoring prompt, used only for the baseline and the optional final. |
 | `assets/compare.md` | The blind A/B prompt. |
 | `assets/skeptic.md` | The skeptical follow-up prompt for a contested round. |

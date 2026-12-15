@@ -7,6 +7,7 @@ Same content, same theme, same font scale, same device type in every round. Writ
 | Situation | Use |
 | --- | --- |
 | App is running on an Android emulator or phone | `adb` screencap (below) |
+| Interactive BottomSheets, Dialogs, or inline cards inside the screen | `hc discover` + `hc state add` (below) |
 | iOS simulator | `xcrun simctl io booted screenshot` |
 | Need pixel-identical shots, no device at all | `flutter test` with `matchesGoldenFile` |
 | Want both phones side by side in one command | attach two devices and pass `--both` |
@@ -16,6 +17,22 @@ Same content, same theme, same font scale, same device type in every round. Writ
 ```dart
 MaterialApp(debugShowCheckedModeBanner: false, ...)
 ```
+
+## Discovering & capturing interactive states (BottomSheet, Dialog, inline widgets)
+
+When a screen has interactive triggers (a button opening a `BottomSheet`, `AlertDialog`, `DropdownButton`, `Tab`, or expandable card), register them once before the baseline capture using Android's `uiautomator` Accessibility XML (0 tokens):
+
+```sh
+hc discover                                           # lists clickable Flutter Semantics nodes + relative bounds
+hc state add "filter-sheet" --pick 1 --reset back     # taps element #1, captures light/dark, presses BACK
+hc state add "details-card" --tap "Details" --reset tap_again   # taps again to collapse an inline card
+hc state add "done-tab" --tap "Completed" --reset "tap:Active"  # switches back to default tab
+hc state list                                         # inspect registered states
+```
+
+In Flutter, text labels and `Tooltip`s map to `content-desc`, and `Semantics(identifier: '...')` maps to `resource-id`. For unlabeled icon buttons (`IconButton` without `tooltip`), `hc discover` records normalized coordinates (`--tap-rel X,Y`) as a resolution-independent fallback.
+
+During blind comparison rounds (`Rounds >= 1`), `hc start` automatically stages only the captures that changed relative to the kept round to save vision tokens (pass `--all-states` to include unchanged states).
 
 ## Android: emulator or real phone
 

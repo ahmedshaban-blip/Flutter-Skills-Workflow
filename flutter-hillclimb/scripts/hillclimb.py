@@ -2,22 +2,24 @@
 """hillclimb.py - score/compare/tally for a screenshot-judged UI climb. No delegate, no council.
 
 Subcommands
-  plan       <run-dir> [--screen NAME] [--criteria a,b,c] [--rounds 4] [--themes light,dark]
-  shots      <run-dir> <label> [--both|--emu|--device] [--scroll [N]] [--resume] [--stitch] [--themes ...]
-  size       <image> [max-side]                     downscale an image for upload
-  brief      <run-dir> <label> [--compare OLD] [--no-clip]
-  save       <run-dir> <label> [reply] [--compare OLD] [--clip]
-  diff       <run-dir> <kept-round> <new-round> [--fast]
-  start      <run-dir> [...]                        capture + prompt: round 0 scores, rounds >= 1 blind A/B; --label final reuses the last kept captures
-  finish     <run-dir> <label> [reply] [--clip] [--compare [REPLY]] [--skeptic REPLY] [--api ...]
-  settle     <run-dir> [decision] [--list|--clear]  record settled design decisions
-  preflight  <dart-path> [--strict]                 0-token static Flutter UI check
-  lint       <run-dir> [--path lib] [--strict]      free design lint; writes lint.json before judging
-  logs       <run-dir> [--round N]
-  compare-html <run-dir> <label> [--kept N] [--embed] [--open]
-  status     <run-dir>
-  next       <run-dir>
-  locate     <run-dir> <label>
+  plan         <run-dir> [--screen NAME] [--criteria a,b,c] [--rounds 4] [--themes light,dark]
+  discover     <run-dir> [--emu|--device] [--all] [--xml-file PATH]
+  state        <run-dir> <list|add|remove|clear> [...]
+  shots        <run-dir> <label> [--both|--emu|--device] [--scroll [N]] [--resume] [--stitch] [--themes ...]
+  size         <image> [max-side]                     downscale an image for upload
+  brief        <run-dir> <label> [--compare OLD] [--no-clip] [--all-states]
+  save         <run-dir> <label> [reply] [--compare OLD] [--clip]
+  diff         <run-dir> <kept-round> <new-round> [--fast]
+  start        <run-dir> [...]                        capture + prompt: round 0 scores, rounds >= 1 blind A/B; --label final reuses the last kept captures
+  finish       <run-dir> <label> [reply] [--clip] [--compare [REPLY]] [--skeptic REPLY] [--api ...]
+  settle       <run-dir> [decision] [--list|--clear]  record settled design decisions
+  preflight    <dart-path> [--strict]                 0-token static Flutter UI check
+  lint         <run-dir> [--path lib] [--strict]      free design lint; writes lint.json before judging
+  logs         <run-dir> [--round N]
+  compare-html <run-dir> [label] [--kept N] [--summary] [--all-rounds] [--embed] [--open]
+  status       <run-dir>
+  next         <run-dir>
+  locate       <run-dir> <label>
 
 Exit code 3 means "decision still pending": a reply was missing or refused.
 """
@@ -34,6 +36,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 PENDING = 3
@@ -89,7 +92,7 @@ def config_for(root):
         print(f"WARNING: {root}/config.json is missing - run `hillclimb plan {root} --screen ... "
               f"--criteria ...` first. Falling back to unset values; the prompt will say \"{UNSET}\" "
               f"where your answers belong.", file=sys.stderr)
-        return {"screen": UNSET, "criteria": [], "rounds": 4, "themes": list(DEFAULT_THEMES), "missing": True}
+        return {"screen": UNSET, "criteria": [], "rounds": 4, "themes": list(DEFAULT_THEMES), "states": [], "missing": True}
     return cfg
 
 
@@ -116,6 +119,11 @@ def format_settled(cfg):
     if isinstance(raw, list):
         return "\n".join(f"- {item}" for item in raw) if raw else "(none yet)"
     return str(raw)
+
+
+def _slugify(name):
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(name or "").strip().lower()).strip("-_")
+    return slug or "state"
 
 
 # ---------- cross-platform clipboard helpers ----------
@@ -184,15 +192,22 @@ def _collect_images(base_dir):
     return found
 
 
-def _prepare_upload_dir(src_dir, dst_dir, max_side=1100):
-    """Create a flat upload folder with downscaled copies (<= max_side px) so originals stay untouched."""
+def _prepare_upload_dir(src_dir, dst_dir, max_side=1100, only_rels=None):
+    """Create a flat upload folder with downscaled copies (<= max_side px) so originals stay untouched.
+
+    When `only_rels` is provided, only images whose relative path matches `only_rels` are staged.
+    """
     if os.path.isdir(dst_dir):
         shutil.rmtree(dst_dir)
     os.makedirs(dst_dir, exist_ok=True)
     imgs = _collect_images(src_dir)
+    allow = {r.replace("\\", "/") for r in only_rels} if only_rels is not None else None
     out_paths = []
     use_pil = _has_pillow()
     for rel, full in imgs:
+        norm_rel = rel.replace("\\", "/")
+        if allow is not None and norm_rel not in allow:
+            continue
         flat_name = rel.replace(os.sep, "_").replace("/", "_")
         out_path = os.path.join(dst_dir, flat_name)
         if use_pil:
@@ -252,6 +267,7 @@ def cmd_plan(args):
             "criteria": criteria,
             "rounds": args.rounds,
             "themes": themes,
+            "states": [],
             "settled": [],
             "created": now(),
             "reviewer": "external vision pass, fresh chat, one per round",
@@ -261,6 +277,7 @@ def cmd_plan(args):
     print(f"screen   : {cfg['screen']}")
     print(f"criteria : {', '.join(cfg['criteria']) or '(not set yet)'}")
     print(f"themes   : {', '.join(cfg.get('themes', DEFAULT_THEMES))}")
+    print(f"states   : {len(cfg.get('states') or [])} interactive state(s)")
     print(f"budget   : {cfg['rounds']} rounds")
     print(f"shots go : {os.path.join(root, 'shots')}/<label>/<theme>/")
 
@@ -293,6 +310,322 @@ def cmd_settle(args):
             print(f"  {idx}. {item}")
 
 
+# ---------- Flutter Accessibility / uiautomator discovery & interactive states ----------
+
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def _parse_uiautomator_xml(xml_text, screen_w=1080, screen_h=2400, include_chrome=False):
+    """Parse Android AccessibilityNodeInfo XML emitted by Flutter's AccessibilityBridge.
+
+    Flutter maps:
+      - Semantics.identifier -> resource-id
+      - Semantics.label / Tooltip -> content-desc
+      - TextField value -> text
+      - Semantics.rect -> bounds="[x1,y1][x2,y2]"
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        die(f"invalid uiautomator XML: {exc}")
+
+    w = max(1, int(screen_w))
+    h = max(1, int(screen_h))
+    items = []
+    seen = set()
+
+    for node in root.iter("node"):
+        clickable = node.attrib.get("clickable") == "true"
+        checkable = node.attrib.get("checkable") == "true"
+        enabled = node.attrib.get("enabled", "true") == "true"
+        if not enabled or not (clickable or checkable):
+            continue
+
+        m = _BOUNDS_RE.search(node.attrib.get("bounds", ""))
+        if not m:
+            continue
+        x1, y1, x2, y2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        rx, ry = round(cx / w, 4), round(cy / h, 4)
+
+        # Skip OS status bar & system gesture navigation bar unless --all is requested
+        if not include_chrome and (ry < 0.03 or ry > 0.96):
+            continue
+
+        res_id = (node.attrib.get("resource-id") or "").strip()
+        desc = (node.attrib.get("content-desc") or "").strip()
+        text = (node.attrib.get("text") or "").strip()
+        label = desc or text
+
+        if res_id:
+            tap_type = "id"
+            target = res_id
+        elif label:
+            tap_type = "label"
+            target = label
+        else:
+            tap_type = "rel"
+            target = f"{rx},{ry}"
+
+        dedup_key = (tap_type, target, round(rx, 2), round(ry, 2))
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        items.append({
+            "index": len(items) + 1,
+            "tap_type": tap_type,
+            "target": target,
+            "resource_id": res_id,
+            "content_desc": desc,
+            "text": text,
+            "bounds": [x1, y1, x2, y2],
+            "center": [cx, cy],
+            "rel": [rx, ry],
+        })
+    return items
+
+
+def _adb_dump_ui_xml(target=None):
+    remote = "/sdcard/hc_ui_dump.xml"
+    dump_res = adb(["shell", "uiautomator", "dump", remote], target)
+    if dump_res.returncode != 0:
+        err = (dump_res.stderr or dump_res.stdout or b"").decode("utf-8", errors="ignore").strip()
+        die(f"uiautomator dump failed: {err or 'ensure screen is unlocked and active'}")
+    cat_res = adb(["exec-out", "cat", remote], target)
+    adb(["shell", "rm", "-f", remote], target)
+    xml_text = (cat_res.stdout or b"").decode("utf-8", errors="ignore")
+    start = xml_text.find("<?xml")
+    if start < 0:
+        start = xml_text.find("<hierarchy")
+    if start < 0:
+        die("uiautomator returned empty XML; ensure the Flutter screen is visible on device")
+    return xml_text[start:]
+
+
+def _pick_single_device(args):
+    if not shutil.which("adb"):
+        die("adb not found on PATH. Install Android platform-tools first.")
+    devices = _adb_devices()
+    if not devices:
+        die("no device/emulator authorised. Run `adb devices` and accept the prompt on the phone.")
+    if getattr(args, "emu", False):
+        t = next((d for d in devices if d.startswith("emulator-")), None)
+        if not t:
+            die("no emulator attached")
+        return t
+    if getattr(args, "device", False):
+        t = next((d for d in devices if not d.startswith("emulator-")), None)
+        if not t:
+            die("no physical device attached")
+        return t
+    if len(devices) > 1:
+        die(f"multiple devices attached ({', '.join(devices)}); pass --emu or --device")
+    return devices[0]
+
+
+def cmd_discover(args):
+    root = args.run_dir
+    os.makedirs(root, exist_ok=True)
+    xml_file = getattr(args, "xml_file", None)
+    if xml_file:
+        if not os.path.exists(xml_file):
+            die(f"XML file not found: {xml_file}")
+        xml_text = open(xml_file, encoding="utf-8", errors="ignore").read()
+        w, h = 1080, 2400
+    else:
+        target = _pick_single_device(args)
+        w, h = _adb_size(target)
+        xml_text = _adb_dump_ui_xml(target)
+
+    items = _parse_uiautomator_xml(xml_text, w, h, include_chrome=bool(getattr(args, "all", False)))
+    out_path = os.path.join(root, "discovered.json")
+    dump(out_path, {"screen_size": [w, h], "count": len(items), "elements": items, "saved": now()})
+
+    if not items:
+        print("discover: 0 interactive elements found on screen.")
+        return
+
+    print(f"discovered {len(items)} interactive element(s) ({w}x{h}) -> {out_path}:\n")
+    for item in items:
+        idx = item["index"]
+        ttype = item["tap_type"]
+        tgt = item["target"]
+        rx, ry = item["rel"]
+        tag = f"[{ttype:<5}]"
+        if ttype == "rel":
+            display = f"(unlabeled icon) rel=({rx}, {ry})"
+        else:
+            display = f'"{tgt}"  rel=({rx}, {ry})'
+        print(f"  #{idx:<2} {tag} {display}")
+    print("\nTo register a state (e.g. a BottomSheet, Dialog, or expandable card):")
+    print(f"  {nxt('state', root, 'add \"<state-name>\" --pick 1 --reset back')}")
+
+
+def _parse_rel_pair(raw):
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 2:
+        die(f"invalid relative coordinates '{raw}'; expected X,Y between 0.0 and 1.0 (e.g. 0.85,0.12)")
+    try:
+        rx, ry = float(parts[0]), float(parts[1])
+    except ValueError:
+        die(f"invalid numeric coordinates '{raw}'")
+    if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
+        die(f"relative coordinates out of range [0.0..1.0]: {rx},{ry}")
+    return [round(rx, 4), round(ry, 4)]
+
+
+def cmd_state(args):
+    root = args.run_dir
+    cfg_path = os.path.join(root, "config.json")
+    cfg = load(cfg_path)
+    if not cfg:
+        die(f"no config.json in {root}; run `start` or `plan` first")
+
+    action = args.action
+    states = list(cfg.get("states") or [])
+
+    if action == "list":
+        if not states:
+            print("(no interactive states configured yet; run `discover` first)")
+            return
+        for idx, st in enumerate(states, 1):
+            rel_txt = f" rel={st['tap_rel']}" if st.get("tap_rel") else ""
+            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}  reset={st.get('reset', 'back')}")
+        return
+
+    if action == "clear":
+        cfg["states"] = []
+        dump(cfg_path, cfg)
+        print("cleared all interactive states")
+        return
+
+    if action == "remove":
+        if not args.name:
+            die("state remove requires <name>")
+        slug = _slugify(args.name)
+        kept_states = [s for s in states if _slugify(s.get("name")) != slug]
+        if len(kept_states) == len(states):
+            die(f"no state named '{args.name}'")
+        cfg["states"] = kept_states
+        dump(cfg_path, cfg)
+        print(f"removed state: {slug}")
+        return
+
+    if action == "add":
+        if not args.name:
+            die("state add requires <name> (e.g. `state add filter-sheet --pick 2`)")
+        slug = _slugify(args.name)
+        reset = (args.reset or "back").strip()
+        if reset not in ("back", "tap_again", "none") and not reset.startswith("tap:"):
+            die(f"invalid --reset '{reset}'; use back, tap_again, tap:<target>, or none")
+        wait_ms = int(args.wait_ms or 550)
+
+        tap_type = None
+        tap_val = None
+        tap_rel = _parse_rel_pair(args.tap_rel) if getattr(args, "tap_rel", None) else None
+
+        if getattr(args, "pick", None) is not None:
+            disc = load(os.path.join(root, "discovered.json"))
+            if not disc or not disc.get("elements"):
+                die(f"no discovered.json in {root}; run `discover` first or pass --tap / --tap-rel")
+            idx = int(args.pick)
+            match = next((e for e in disc["elements"] if int(e.get("index", 0)) == idx), None)
+            if not match:
+                die(f"element #{idx} not found in discovered.json (valid: 1..{len(disc['elements'])})")
+            tap_type = match["tap_type"]
+            tap_val = match["target"]
+            tap_rel = tap_rel or match.get("rel")
+        elif getattr(args, "tap_id", None):
+            tap_type = "id"
+            tap_val = args.tap_id.strip()
+        elif getattr(args, "tap", None):
+            tap_type = "label"
+            tap_val = args.tap.strip()
+        elif tap_rel is not None:
+            tap_type = "rel"
+            tap_val = f"{tap_rel[0]},{tap_rel[1]}"
+        else:
+            die("state add needs one of: --pick N, --tap \"Label\", --tap-id \"id\", or --tap-rel X,Y")
+
+        entry = {
+            "name": slug,
+            "tap": tap_val,
+            "tap_type": tap_type,
+            "reset": reset,
+            "wait_ms": wait_ms,
+        }
+        if tap_rel is not None:
+            entry["tap_rel"] = tap_rel
+
+        replaced = False
+        for i, existing in enumerate(states):
+            if _slugify(existing.get("name")) == slug:
+                states[i] = entry
+                replaced = True
+                break
+        if not replaced:
+            states.append(entry)
+
+        cfg["states"] = states
+        dump(cfg_path, cfg)
+        verb = "updated" if replaced else "added"
+        print(f"{verb} state '{slug}': tap={tap_type}:{tap_val} reset={reset} wait={wait_ms}ms")
+        return
+
+    die(f"unknown state action '{action}'; use list, add, remove, or clear")
+
+
+def _find_node_coords(items, tap_type, target):
+    """Find matching element center [x, y] from parsed uiautomator elements."""
+    needle = str(target or "").strip()
+    if not needle:
+        return None
+    if tap_type == "id":
+        for e in items:
+            rid = e.get("resource_id") or ""
+            if rid == needle or rid.endswith("/" + needle):
+                return e["center"]
+    needle_low = needle.lower()
+    # Exact match on content-desc or text first
+    for e in items:
+        desc = (e.get("content_desc") or "").lower()
+        txt = (e.get("text") or "").lower()
+        if desc == needle_low or txt == needle_low:
+            return e["center"]
+    # Substring fallback
+    for e in items:
+        desc = (e.get("content_desc") or "").lower()
+        txt = (e.get("text") or "").lower()
+        if needle_low in desc or needle_low in txt:
+            return e["center"]
+    return None
+
+
+def _resolve_state_tap(state, target, w, h, xml_cache):
+    """Resolve pixel coordinates [x, y] to open an interactive state on device."""
+    tap_type = state.get("tap_type", "label")
+    tap_val = state.get("tap", "")
+    tap_rel = state.get("tap_rel")
+
+    if tap_type == "rel" and tap_rel:
+        return [int(tap_rel[0] * w), int(tap_rel[1] * h)]
+
+    if xml_cache[0] is None:
+        xml_text = _adb_dump_ui_xml(target)
+        xml_cache[0] = _parse_uiautomator_xml(xml_text, w, h, include_chrome=True)
+
+    coords = _find_node_coords(xml_cache[0], tap_type, tap_val)
+    if coords:
+        return coords
+    if tap_rel:
+        return [int(tap_rel[0] * w), int(tap_rel[1] * h)]
+    return None
+
+
 # ---------- ADB & pixel-exact scroll alignment ----------
 
 def adb(args_list, device=None):
@@ -301,17 +634,15 @@ def adb(args_list, device=None):
 
 
 def _adb_size(device=None):
-    out = adb(["shell", "wm", "size"], device).stdout
-    text = out.decode("utf-8", "ignore") if isinstance(out, bytes) else (out or "")
-    m = re.findall(r"(\d+)x(\d+)", text)
-    return (int(m[-1][0]), int(m[-1][1])) if m else (1080, 2400)
+    out = adb(["shell", "wm", "size"], device).stdout.decode("utf-8", errors="ignore")
+    m = re.search(r"(\d+)x(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
 
 
 def _adb_screencap(device=None):
     png = adb(["exec-out", "screencap", "-p"], device)
     if png.returncode != 0 or not png.stdout:
-        err = png.stderr.decode("utf-8", "ignore") if isinstance(png.stderr, bytes) else png.stderr
-        die(f"screencap failed: {err.strip()}")
+        die("screencap failed - is the device unlocked and awake?")
     return png.stdout.encode("latin-1") if isinstance(png.stdout, str) else png.stdout
 
 
@@ -527,9 +858,58 @@ def _slow_drag_down(cx, y_bot, y_top, dur_ms, target):
     time.sleep(0.65)
 
 
+def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, h, base_fp, taken):
+    """Open each configured interactive state (BottomSheet, Dialog, inline widget), capture it, and reset."""
+    if not states:
+        return
+    xml_cache = [None]
+    for st in states:
+        slug = _slugify(st.get("name"))
+        coords = _resolve_state_tap(st, target, w, h, xml_cache)
+        if not coords:
+            print(f"WARNING: {state_key} state '{slug}': could not find target '{st.get('tap')}', skipping",
+                  file=sys.stderr)
+            continue
+        tx, ty = coords
+        wait_s = max(0.15, int(st.get("wait_ms") or 550) / 1000.0)
+        adb(["shell", "input", "tap", str(tx), str(ty)], target)
+        time.sleep(wait_s)
+
+        st_bytes = _adb_screencap(target)
+        spath = os.path.join(theme_dir, f"state-{slug}.png")
+        with open(spath, "wb") as fh:
+            fh.write(st_bytes)
+        taken.append((spath, theme, f"state-{slug}", target))
+        print(f"captured {spath} (state '{slug}')")
+
+        # Reset UI back to base screen
+        reset = (st.get("reset") or "back").strip()
+        if reset == "back":
+            adb(["shell", "input", "keyevent", "4"], target)
+            time.sleep(0.45)
+        elif reset == "tap_again":
+            adb(["shell", "input", "tap", str(tx), str(ty)], target)
+            time.sleep(0.45)
+        elif reset.startswith("tap:"):
+            r_target = reset[4:].strip()
+            r_xml = [None]
+            r_coords = _resolve_state_tap({"tap_type": "label", "tap": r_target}, target, w, h, r_xml)
+            if r_coords:
+                adb(["shell", "input", "tap", str(r_coords[0]), str(r_coords[1])], target)
+                time.sleep(0.45)
+
+        if base_fp and reset != "none":
+            after_fp = _content_fingerprint(_adb_screencap(target))
+            if after_fp != base_fp:
+                print(f"WARNING: {state_key} state '{slug}': screen did not return to base after reset={reset}",
+                      file=sys.stderr)
+
+
 def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, resume, want_stitch,
-                        use_exact, out_dir, scroll_state, state_path, taken, stitched_files):
-    w, h = _adb_size(target) if (scroll_steps > 0 or resume) else (1080, 2400)
+                        use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None):
+    states = list(states or [])
+    need_size = scroll_steps > 0 or resume or bool(states)
+    w, h = _adb_size(target) if need_size else (1080, 2400)
     cx, y_bot, y_top, dur = w // 2, int(h * 0.78), int(h * 0.20), 1250
     cache_dir = os.path.join(root, ".scroll_cache", label, dev_prefix or "default")
 
@@ -564,11 +944,13 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                     cur_bytes = _adb_screencap(target)
                     cur_fp = _content_fingerprint(cur_bytes)
                 prev_fp, swipes_done, swipes_to_unwind = cur_fp, prior_swipes, replayed
+                base_fp = None
             else:
                 t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
                 start_step = 0
                 prev_bytes = _adb_screencap(target)
                 prev_fp = _content_fingerprint(prev_bytes)
+                base_fp = prev_fp
                 path = os.path.join(theme_dir, "screen.png")
                 with open(path, "wb") as fh:
                     fh.write(prev_bytes)
@@ -610,6 +992,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             for _ in range(swipes_to_unwind):
                 adb(["shell", "input", "swipe", str(t_cx), str(t_y_top), str(t_cx), str(t_y_bot), "400"], target)
                 time.sleep(0.45)
+
+            if not resume and states:
+                _capture_interactive_states(states, target, theme, state_key, theme_dir, w, h, base_fp, taken)
             continue
 
         # Exact pixel-aligned non-overlapping capture (Pillow)
@@ -640,6 +1025,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                 cur_fp = _content_fingerprint(cur_bytes)
             prev_im = Image.open(io.BytesIO(cur_bytes)).convert("RGB")
             prev_fp, swipes_done, swipes_to_unwind = cur_fp, prior_swipes, replayed
+            base_fp = None
             pending_strips = [Image.open(tail_cache).convert("RGB")] if os.path.exists(tail_cache) else []
             stitched_strips = [Image.open(full_cache).convert("RGB")] if (want_stitch and os.path.exists(full_cache)) else []
         else:
@@ -647,6 +1033,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             start_step = 0
             first_bytes = _adb_screencap(target)
             prev_fp = _content_fingerprint(first_bytes)
+            base_fp = prev_fp
             prev_im = Image.open(io.BytesIO(first_bytes)).convert("RGB")
             path = os.path.join(theme_dir, "screen.png")
             with open(path, "wb") as fh:
@@ -785,6 +1172,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             adb(["shell", "input", "swipe", str(t_cx), str(t_y_top), str(t_cx), str(t_y_bot), "400"], target)
             time.sleep(0.45)
 
+        if not resume and states:
+            _capture_interactive_states(states, target, theme, state_key, theme_dir, im_w, im_h, base_fp, taken)
+
     adb(["shell", "cmd", "uimode", "night", "no"], target)
 
 
@@ -817,6 +1207,7 @@ def cmd_shots(args):
 
     cfg = config_for(root) if os.path.exists(os.path.join(root, "config.json")) else {}
     themes = parse_themes(getattr(args, "themes", None), cfg)
+    states = cfg.get("states") or []
     out_dir = os.path.join(root, "shots", label)
     os.makedirs(out_dir, exist_ok=True)
     scroll_steps = getattr(args, "scroll", 0) or 0
@@ -847,7 +1238,7 @@ def cmd_shots(args):
             dev_prefix = dev.replace(":", "_")
         _capture_for_device(
             root, label, dev, dev_prefix, themes, scroll_steps, resume, want_stitch,
-            use_exact, out_dir, scroll_state, state_path, taken, stitched_files,
+            use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=states,
         )
 
     manifest = {
@@ -855,6 +1246,7 @@ def cmd_shots(args):
         "when": now(),
         "devices": targets,
         "themes": themes,
+        "states": [s.get("name") for s in states],
         "theme_note": "theme toggled with `adb shell cmd uimode night`; ignore if the app hard-codes its theme",
         "scroll_state": "scroll_state.json",
         "images": [{"file": os.path.relpath(pth, out_dir), "theme": th, "state": st, "device": dv}
@@ -918,12 +1310,38 @@ def bias_warning(root):
     return None
 
 
-# ---------- brief (blind A/B + auto upload resize + clipboard) ----------
+# ---------- brief (blind A/B + delta token filter + auto upload resize + clipboard) ----------
+
+def _file_content_fingerprint(path):
+    with open(path, "rb") as fh:
+        return _content_fingerprint(fh.read())
+
+
+def _select_delta_rels(kept_dir, new_dir):
+    """Return (selected_rels, total_count, skipped_count) keeping only changed captures when multi-image."""
+    new_map = {rel.replace("\\", "/"): full for rel, full in _collect_images(new_dir)}
+    old_map = {rel.replace("\\", "/"): full for rel, full in _collect_images(kept_dir)}
+    all_rels = sorted(new_map.keys())
+    if len(all_rels) <= 1 or not old_map:
+        return all_rels, len(all_rels), 0
+
+    changed = []
+    for rel in all_rels:
+        if rel not in old_map:
+            changed.append(rel)
+        elif _file_content_fingerprint(new_map[rel]) != _file_content_fingerprint(old_map[rel]):
+            changed.append(rel)
+
+    if 0 < len(changed) < len(all_rels):
+        return changed, len(all_rels), len(all_rels) - len(changed)
+    return all_rels, len(all_rels), 0
+
 
 def cmd_brief(args):
     root, label = args.run_dir, args.label
     cfg = config_for(root)
     no_clip = bool(getattr(args, "no_clip", False))
+    all_states = bool(getattr(args, "all_states", False))
     themes = cfg.get("themes") or list(DEFAULT_THEMES)
     upload_root = os.path.join(root, "upload", label)
 
@@ -940,11 +1358,26 @@ def cmd_brief(args):
             mapping = mapping_for(label)
             dump(map_path, mapping)
 
-        src_for = {"kept": os.path.join(root, "shots", args.compare), "new": os.path.join(root, "shots", label)}
+        kept_shots = os.path.join(root, "shots", args.compare)
+        new_shots = os.path.join(root, "shots", label)
+        only_rels = None
+        skipped_count = 0
+        total_count = len(_collect_images(new_shots))
+        if not all_states:
+            selected_rels, total_count, skipped_count = _select_delta_rels(kept_shots, new_shots)
+            if skipped_count > 0:
+                only_rels = selected_rels
+
+        src_for = {"kept": kept_shots, "new": new_shots}
         dir_a = os.path.join(upload_root, "A")
         dir_b = os.path.join(upload_root, "B")
-        _prepare_upload_dir(src_for[mapping["A"]], dir_a)
-        _prepare_upload_dir(src_for[mapping["B"]], dir_b)
+        _prepare_upload_dir(src_for[mapping["A"]], dir_a, only_rels=only_rels)
+        _prepare_upload_dir(src_for[mapping["B"]], dir_b, only_rels=only_rels)
+
+        mapping_meta = dict(mapping)
+        mapping_meta["staged_count"] = total_count - skipped_count
+        mapping_meta["skipped_unchanged"] = skipped_count
+        dump(map_path, mapping_meta)
 
         template = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "compare.md"), encoding="utf-8").read()
         out = os.path.join(rd(root, label), "prompt-compare.md")
@@ -955,6 +1388,9 @@ def cmd_brief(args):
         open(out, "w", encoding="utf-8").write(body)
         copied = False if no_clip else _clip_copy(body)
         print(f"prompt   : {out}" + ("  [copied to clipboard]" if copied else ""))
+        if skipped_count > 0:
+            print(f"delta    : staged {total_count - skipped_count}/{total_count} changed capture(s) "
+                  f"(skipped {skipped_count} unchanged state(s); pass --all-states to include all)")
         print(f"folder A : {os.path.abspath(dir_a)}/   (blind, sides alternated per round, resized <=1100px)")
         print(f"folder B : {os.path.abspath(dir_b)}/   (blind, sides alternated per round, resized <=1100px)")
         print(f"then     : {nxt('finish', root, f'{label} --compare --clip')}")
@@ -1253,7 +1689,6 @@ def cmd_skeptic(root, label, reply_path):
     mapping = compare.get("mapping") or {"A": "new", "B": "kept"}
     new_letter = "A" if mapping.get("A") == "new" else "B"
     pick = better.get("overall")
-    blocking = [r for r in (compare.get("regressions") or []) if r.get("worse_in") == new_letter]
     case = "same" if pick == "same" else "single-regression"
 
     text = _clip_paste() if reply_path == "__CLIP__" else open(reply_path, encoding="utf-8").read()
@@ -1330,8 +1765,15 @@ def last_kept(root, exclude=None):
             continue
         c = load(os.path.join(base, d, "compare-verdict.json"), {})
         v = load(os.path.join(base, d, "verdict.json"), {})
-        if c.get("complete") and c.get("better_overall") == "new":
+        if c.get("decision") == "kept":
             done.append(d)
+        elif c.get("decision") == "reverted":
+            continue
+        elif c.get("complete") and c.get("better_overall") == "new":
+            new_letter = "A" if (c.get("mapping") or {}).get("A") == "new" else "B"
+            blocking = [r for r in (c.get("regressions") or []) if r.get("worse_in") == new_letter]
+            if not blocking:
+                done.append(d)
         elif not c and v.get("complete"):
             done.append(d)
     return max(done, key=int) if done else None
@@ -1349,7 +1791,8 @@ ACTION = """
 
 def cmd_start(args):
     root = args.run_dir
-    if args.label != "final" and not args.golden and not shutil.which("adb"):
+    label_hint = getattr(args, "label", None)
+    if label_hint != "final" and not args.golden and not shutil.which("adb"):
         die("adb is not on PATH, so there is nothing to capture from. Install platform-tools, "
             "or capture with golden tests and pass --golden (see references/capture.md).")
     if not os.path.exists(os.path.join(root, "config.json")):
@@ -1358,7 +1801,7 @@ def cmd_start(args):
         cmd_plan(argparse.Namespace(run_dir=root, screen=args.screen, criteria=args.criteria,
                                     rounds=args.rounds, themes=args.themes))
         print()
-    label = str(args.label or pick_label(root))
+    label = str(label_hint or pick_label(root))
     is_final = label == "final"
     is_baseline = label in ("0", "review")
 
@@ -1379,6 +1822,7 @@ def cmd_start(args):
     print()
 
     no_clip = args.no_clip or bool(args.api)
+    all_states = bool(getattr(args, "all_states", False))
 
     if not is_final and not is_baseline:
         # Rounds >= 1: one blind comparison against the last kept round. No score pass.
@@ -1387,7 +1831,7 @@ def cmd_start(args):
             die(f"round {label} needs a kept round to compare against; run the baseline first")
         if phantom_guard(root, label, kept):
             sys.exit(PENDING)
-        cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=no_clip))
+        cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=kept, no_clip=no_clip, all_states=all_states))
         if args.api:
             _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True)
             return
@@ -1401,7 +1845,7 @@ def cmd_start(args):
         if not shots_label:
             die("--final needs a kept round; run at least one judged round first")
     cmd_brief(argparse.Namespace(run_dir=root, label=label, compare=None, no_clip=no_clip,
-                                 shots_label=shots_label))
+                                 shots_label=shots_label, all_states=all_states))
     if args.api:
         prompt_path = os.path.join(rd(root, label), "prompt.md")
         prompt_text = open(prompt_path, encoding="utf-8").read()
@@ -1413,7 +1857,7 @@ def cmd_start(args):
         cmd_finish(argparse.Namespace(
             run_dir=root, label=label, reply=reply_file, compare=None, clip=False,
             kept=args.kept, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
-            no_clip=True,
+            no_clip=True, all_states=all_states,
         ))
         return
 
@@ -1466,7 +1910,7 @@ def cmd_finish(args):
 
     if label == "final":
         print(f"final score stored: {os.path.join(rd(root, label), 'verdict.json')}")
-        print(f"next: {nxt('status', root)}     # then write the final report")
+        print(f"next: {nxt('status', root)}     # then write the final report or run `hc html --open`")
         return
     if label in ("0", "review"):
         print(f"next: {nxt('start', root)}     # change the design, then capture round 1")
@@ -1643,7 +2087,7 @@ def cmd_lint(args):
         die(f"lint --strict: {len(suspects)} suspect(s); fix them before capturing", 1)
 
 
-# ---------- reporting views (logs + compare-html with Diff Heatmap) ----------
+# ---------- reporting views (logs + compare-html with Summary Mode, Timeline & Multi-State Gallery) ----------
 
 def round_rows(root):
     base = os.path.join(root, "rounds")
@@ -1652,6 +2096,8 @@ def round_rows(root):
     rows = []
 
     def natural(name):
+        if name == "final":
+            return (2, 0, name)
         m = re.match(r"(\d+)(.*)$", name)
         return (0, int(m.group(1)), m.group(2)) if m else (1, 0, name)
 
@@ -1672,6 +2118,10 @@ def state_of(row):
         if c.get("decision"):
             return c["decision"]
         pick = c.get("better_overall")
+        new_letter = "A" if (c.get("mapping") or {}).get("A") == "new" else "B"
+        blocking = [r for r in (c.get("regressions") or []) if r.get("worse_in") == new_letter]
+        if pick == "new" and blocking:
+            return "reverted"
         return {"new": "kept", "kept": "reverted", "same": "reverted"}.get(pick, pick or "?")
     if row["score"] and row["score"].get("complete"):
         return "scored"
@@ -1761,69 +2211,161 @@ CSS = """
 :root { color-scheme: light dark; }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 24px; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-       background: #0f1115; color: #e8eaee; }
-h1 { font-size: 20px; margin: 0 0 4px; }
-h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .06em; color: #9aa3b2; margin: 28px 0 10px; }
-.meta { color: #9aa3b2; font-size: 13px; }
-.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+       background: #0f1115; color: #e8eaee; max-width: 1400px; margin-inline: auto; }
+h1 { font-size: 22px; margin: 0 0 6px; }
+h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .07em; color: #9aa3b2; margin: 30px 0 12px; border-bottom: 1px solid #252a34; padding-bottom: 6px; }
+h3 { font-size: 15px; margin: 18px 0 8px; color: #d5dae3; }
+.meta { color: #9aa3b2; font-size: 13px; margin-bottom: 12px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
 .grid.cols3 { grid-template-columns: repeat(3, 1fr); }
 figure { margin: 0; background: #171a21; border: 1px solid #252a34; border-radius: 10px; overflow: hidden; }
-figure img { display: block; width: 100%; height: auto; background: #000; }
-figcaption { padding: 8px 10px; font-size: 12px; color: #9aa3b2; border-bottom: 1px solid #252a34; }
-table { border-collapse: collapse; width: 100%; font-size: 14px; }
-th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #252a34; }
-th { color: #9aa3b2; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
-.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+figure img { display: block; width: 100%; height: auto; background: #000; cursor: zoom-in; }
+figcaption { padding: 8px 10px; font-size: 12px; color: #9aa3b2; border-bottom: 1px solid #252a34; display: flex; justify-content: space-between; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; background: #171a21; border-radius: 10px; overflow: hidden; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid #252a34; vertical-align: top; }
+th { color: #9aa3b2; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; background: #13161c; }
+.pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; }
 .high { background: #4c1d1d; color: #ffb4b4; } .medium { background: #4a3512; color: #ffd79a; }
 .low { background: #1e3547; color: #a8d8ff; }
 .kept { background: #12351f; color: #8ff0b0; } .reverted { background: #3b1a1f; color: #ffb0b8; }
 .scored, .pending, .empty { background: #23272f; color: #c2c9d4; }
 .card { background: #171a21; border: 1px solid #252a34; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
-.card b { color: #fff; } .where { color: #8d96a5; font-size: 13px; }
-a { color: #7cc4ff; }
+.card b { color: #fff; } .where { color: #8d96a5; font-size: 13px; margin-top: 4px; }
+.badge-state { background: #222938; color: #8ab4f8; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+#lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.88); z-index: 9999; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out; }
+#lightbox.open { display: flex; }
+#lightbox img { max-width: 95vw; max-height: 92vh; border-radius: 8px; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+"""
+
+LIGHTBOX_JS = """
+<div id="lightbox" onclick="this.classList.remove('open')"><img id="lb-img" src="" alt="zoom"></div>
+<script>
+document.querySelectorAll('figure img').forEach(img => {
+  img.addEventListener('click', () => {
+    document.getElementById('lb-img').src = img.src;
+    document.getElementById('lightbox').classList.add('open');
+  });
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') document.getElementById('lightbox').classList.remove('open');
+});
+</script>
 """
 
 
-def cmd_compare_html(args):
-    root, label = args.run_dir, args.label
-    rows = {r["label"]: r for r in round_rows(root)}
-    if label not in rows:
-        die(f"no round {label} in {root}")
-    cfg = config_for(root)
-    kept = args.kept or last_kept(root, exclude=label)
-    prev = rows.get(kept) if kept else None
+def _format_capture_title(rel):
+    """Turn 'light/state-filter-sheet.png' into ('light', 'State: filter-sheet')."""
+    norm = rel.replace("\\", "/")
+    parts = norm.split("/")
+    theme = parts[0] if len(parts) > 1 else "default"
+    fname = os.path.splitext(parts[-1])[0]
+    if fname == "screen":
+        kind = "Base Screen"
+    elif fname.startswith("state-"):
+        kind = f"State: {fname[6:]}"
+    elif fname.startswith("screen-scroll-"):
+        kind = f"Scroll #{fname[14:]}"
+    else:
+        kind = fname
+    return theme, kind
 
-    new_imgs = dict(_collect_images(os.path.join(root, "shots", label)))
+
+def _is_climb_complete(rows, budget):
+    if "final" in rows:
+        return True
+    decided = [r for lbl, r in rows.items() if lbl.isdigit() and lbl != "0" and state_of(r) in ("kept", "reverted")]
+    return len(decided) >= max(1, int(budget or 4))
+
+
+def cmd_compare_html(args):
+    root = args.run_dir
+    all_rows = round_rows(root)
+    rows = {r["label"]: r for r in all_rows}
+    if not rows:
+        die(f"no rounds in {root}")
+    cfg = config_for(root)
+
+    explicit_label = getattr(args, "label", None)
+    force_summary = bool(getattr(args, "summary", False))
+    auto_summary = (explicit_label is None) and _is_climb_complete(rows, cfg.get("rounds", 4))
+    is_summary = force_summary or auto_summary
+
+    if is_summary:
+        kept = args.kept or ("0" if "0" in rows else all_rows[0]["label"])
+        target_label = explicit_label if (explicit_label and explicit_label != "final") else (last_kept(root) or kept)
+        html_path = os.path.join(root, "review-summary.html")
+        title_text = f"{cfg.get('screen')} — Full Climb Summary (Baseline {kept} vs Final {target_label})"
+    else:
+        target_label = explicit_label or all_rows[-1]["label"]
+        if target_label not in rows:
+            die(f"no round {target_label} in {root}")
+        kept = args.kept or last_kept(root, exclude=target_label)
+        html_path = os.path.join(root, f"review-{target_label}.html")
+        title_text = f"{cfg.get('screen')} — round {target_label}"
+
+    prev = rows.get(kept) if kept else None
+    target_row = rows.get(target_label) or {}
+
+    new_imgs = dict(_collect_images(os.path.join(root, "shots", target_label)))
     old_imgs = dict(_collect_images(os.path.join(root, "shots", kept))) if kept else {}
     pairs = sorted(set(new_imgs) | set(old_imgs))
-    html_path = os.path.join(root, f"review-{label}.html")
     has_diff = bool(kept) and _has_pillow()
 
-    parts = [f"<!doctype html><meta charset='utf-8'><title>{label} review</title><style>{CSS}</style>"]
-    parts.append(f"<h1>{cfg.get('screen')} — round {label}</h1>")
-    state = state_of(rows[label])
-    score = rows[label].get("score") or {}
-    comp = rows[label].get("compare") or {}
-    parts.append(f"<div class='meta'>state <span class='pill {state}'>{state}</span>")
+    parts = [f"<!doctype html><meta charset='utf-8'><title>{title_text}</title><style>{CSS}</style>"]
+    parts.append(f"<h1>{title_text}</h1>")
+    state = "summary" if is_summary else state_of(target_row)
+    pill_cls = "kept" if is_summary else state
+    parts.append(f"<div class='meta'>mode <span class='pill {pill_cls}'>{state}</span>")
     if kept:
-        parts.append(f" · compared against round {kept}")
+        parts.append(f" · baseline/kept: <b>round {kept}</b> vs candidate: <b>round {target_label}</b>")
     warning = bias_warning(root)
     if warning:
         parts.append(f" · <span style='color:#ffb4b4'>{warning}</span>")
     parts.append("</div>")
 
-    if score.get("scores") and prev and prev.get("score"):
-        parts.append("<h2>Scores</h2><table><tr><th>criterion</th><th>")
-        parts.append(f"round {kept}</th><th>round {label}</th><th>change</th></tr>")
-        for key in score["criteria"] + ["overall"]:
-            a = (prev["score"].get("scores") or {}).get(key)
-            b = (score.get("scores") or {}).get(key)
+    # Score comparison table: Baseline (0) vs Final (if available) or Target round score
+    base_score_doc = (rows.get("0") or {}).get("score") if is_summary else (prev.get("score") if prev else None)
+    final_score_doc = (rows.get("final") or {}).get("score") if (is_summary and "final" in rows) else target_row.get("score")
+    if base_score_doc and base_score_doc.get("scores") and final_score_doc and final_score_doc.get("scores"):
+        right_hdr = "final score" if (is_summary and "final" in rows) else f"round {target_label}"
+        left_hdr = "round 0 (baseline)" if is_summary else f"round {kept}"
+        parts.append(f"<h2>Scores</h2><table><tr><th>criterion</th><th>{left_hdr}</th><th>{right_hdr}</th><th>change</th></tr>")
+        for key in (final_score_doc.get("criteria") or cfg.get("criteria") or []) + ["overall"]:
+            a = (base_score_doc.get("scores") or {}).get(key)
+            b = (final_score_doc.get("scores") or {}).get(key)
             if a is None or b is None:
                 continue
             d = b - a
             cls = "kept" if d > 0 else ("reverted" if d < 0 else "")
             mark = f"<span class='pill {cls}'>{'+' if d > 0 else ''}{d}</span>" if d else "0"
             parts.append(f"<tr><td>{key}</td><td>{a}</td><td>{b}</td><td>{mark}</td></tr>")
+        parts.append("</table>")
+
+    # Full Progression Timeline (always in summary mode, or when --all-rounds is passed)
+    show_timeline = is_summary or bool(getattr(args, "all_rounds", False))
+    if show_timeline and len(all_rows) > 1:
+        parts.append("<h2>Progression Timeline</h2>")
+        parts.append("<table><tr><th>round</th><th>outcome</th><th>blind pick</th><th>skeptic</th><th>summary / reason</th></tr>")
+        for r in all_rows:
+            r_lbl = r["label"]
+            r_state = state_of(r)
+            r_comp = r.get("compare") or {}
+            r_score = r.get("score") or {}
+            pick_txt = r_comp.get("better_overall") or "-"
+            if r_comp.get("mapping") and pick_txt in ("new", "kept"):
+                m = r_comp["mapping"]
+                folder = "A" if m.get("A") == pick_txt else "B"
+                pick_txt = f"{pick_txt} (folder {folder})"
+            sk = r_comp.get("skeptic")
+            sk_txt = f"{sk.get('case')}: {len(sk.get('confirmed') or [])} confirmed, {len(sk.get('retracted') or [])} retracted" if sk else "-"
+            reason = r_comp.get("why") or r_score.get("verdict") or "-"
+            parts.append(
+                f"<tr><td><b>{r_lbl}</b></td>"
+                f"<td><span class='pill {r_state}'>{r_state}</span></td>"
+                f"<td>{pick_txt}</td>"
+                f"<td>{sk_txt}</td>"
+                f"<td>{reason}</td></tr>"
+            )
         parts.append("</table>")
 
     def img_src(fpath):
@@ -1833,39 +2375,45 @@ def cmd_compare_html(args):
         return os.path.relpath(fpath, os.path.dirname(html_path)).replace(os.sep, "/")
 
     grid_cls = "grid cols3" if has_diff else "grid"
-    parts.append(f"<h2>Captures</h2><div class='{grid_cls}'>")
+    parts.append("<h2>Captures (Base Screen &amp; Interactive States)</h2>")
     for rel in pairs:
-        for lbl, store in ((f"round {kept}" if kept else "kept", old_imgs), (f"round {label}", new_imgs)):
+        theme_name, kind_name = _format_capture_title(rel)
+        parts.append(f"<h3><span class='badge-state'>{theme_name}</span> &nbsp;{kind_name} <span class='where'>({rel})</span></h3>")
+        parts.append(f"<div class='{grid_cls}'>")
+        for lbl, store in ((f"round {kept}" if kept else "kept", old_imgs), (f"round {target_label}", new_imgs)):
             if rel in store:
-                parts.append(f"<figure><figcaption>{lbl} · {rel}</figcaption>"
+                parts.append(f"<figure><figcaption><span>{lbl}</span><span>{kind_name}</span></figcaption>"
                              f"<img src='{img_src(store[rel])}' alt='{lbl} {rel}'></figure>")
             else:
-                parts.append(f"<figure><figcaption>{lbl} · {rel}</figcaption>"
+                parts.append(f"<figure><figcaption><span>{lbl}</span><span>{kind_name}</span></figcaption>"
                              f"<div style='padding:40px;text-align:center;color:#8d96a5'>not captured</div></figure>")
         if has_diff:
             if rel in old_imgs and rel in new_imgs:
-                diff_out = os.path.join(root, ".diff_cache", label, rel.replace(os.sep, "_"))
+                diff_tag = f"{kept}-vs-{target_label}" if is_summary else target_label
+                diff_out = os.path.join(root, ".diff_cache", diff_tag, rel.replace(os.sep, "_").replace("/", "_"))
                 if _make_diff_heatmap(old_imgs[rel], new_imgs[rel], diff_out):
-                    parts.append(f"<figure><figcaption>diff heatmap · {rel}</figcaption>"
+                    parts.append(f"<figure><figcaption><span>diff heatmap</span><span>changed pixels in red</span></figcaption>"
                                  f"<img src='{img_src(diff_out)}' alt='diff {rel}'></figure>")
                 else:
-                    parts.append(f"<figure><figcaption>diff heatmap · {rel}</figcaption>"
-                                 f"<div style='padding:40px;text-align:center;color:#8d96a5'>diff unavailable</div></figure>")
+                    parts.append("<figure><figcaption>diff heatmap</figcaption>"
+                                 "<div style='padding:40px;text-align:center;color:#8d96a5'>diff unavailable</div></figure>")
             else:
-                parts.append(f"<figure><figcaption>diff heatmap · {rel}</figcaption>"
-                             f"<div style='padding:40px;text-align:center;color:#8d96a5'>no pair</div></figure>")
-    parts.append("</div>")
+                parts.append("<figure><figcaption>diff heatmap</figcaption>"
+                             "<div style='padding:40px;text-align:center;color:#8d96a5'>no pair</div></figure>")
+        parts.append("</div>")
 
+    score = final_score_doc or {}
+    comp = target_row.get("compare") or {}
     if score.get("verdict") or comp.get("why"):
-        parts.append("<h2>Reviewer</h2>")
+        parts.append("<h2>Reviewer Notes</h2>")
         if score.get("verdict"):
-            parts.append(f"<div class='card'>{score['verdict']}</div>")
+            parts.append(f"<div class='card'><b>Score verdict:</b> {score['verdict']}</div>")
         if comp.get("why"):
-            parts.append(f"<div class='card'><b>blind pick: {comp.get('better_overall')}</b><br>{comp['why']}</div>")
+            parts.append(f"<div class='card'><b>Blind pick ({comp.get('better_overall')}):</b> {comp['why']}</div>")
 
     findings = sorted(score.get("findings", []), key=lambda f: SEV_ORDER.get(f.get("severity"), 3))
     if findings:
-        parts.append("<h2>Findings</h2>")
+        parts.append("<h2>Open Findings</h2>")
         for f in findings:
             sev = f.get("severity", "low")
             parts.append("<div class='card'>"
@@ -1880,8 +2428,9 @@ def cmd_compare_html(args):
             parts.append(f"<div class='card'><span class='pill high'>regression</span> "
                          f"worse in {r.get('worse_in')}<div class='where'>{r.get('evidence')}: {r.get('what')}</div></div>")
     if score.get("strengths"):
-        parts.append("<h2>Keep</h2><div class='card'>" + "<br>".join(score["strengths"]) + "</div>")
+        parts.append("<h2>Strengths to Keep</h2><div class='card'>" + "<br>".join(score["strengths"]) + "</div>")
 
+    parts.append(LIGHTBOX_JS)
     with open(html_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(parts))
     print(f"wrote {html_path}")
@@ -1895,7 +2444,8 @@ def cmd_compare_html(args):
 def cmd_status(args):
     root = args.run_dir
     cfg = config_for(root)
-    print(f"{cfg.get('screen')}  |  {', '.join(cfg.get('criteria', []))}  |  budget {cfg.get('rounds')}")
+    states_cnt = len(cfg.get("states") or [])
+    print(f"{cfg.get('screen')}  |  {', '.join(cfg.get('criteria', []))}  |  budget {cfg.get('rounds')}  |  states {states_cnt}")
     rounds = sorted(os.listdir(os.path.join(root, "rounds"))) if os.path.isdir(os.path.join(root, "rounds")) else []
     for label in rounds:
         parts = []
@@ -1909,7 +2459,7 @@ def cmd_status(args):
             parts.append(f"picked {c.get('better_overall')}")
         elif c:
             parts.append(f"compare pending ({c.get('reason')})")
-        print(f"  {label:<4} {' | '.join(parts) or 'no verdict yet'}")
+        print(f"  {label:<6} {' | '.join(parts) or 'no verdict yet'}")
 
 
 def cmd_locate(args):
@@ -1935,6 +2485,23 @@ def main():
     s = sub.add_parser("plan"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes"); s.set_defaults(fn=cmd_plan)
 
+    s = sub.add_parser("discover"); s.add_argument("run_dir")
+    s.add_argument("--all", action="store_true", help="include status/navigation bar nodes")
+    s.add_argument("--xml-file", help="parse an existing uiautomator XML file instead of calling adb")
+    gd = s.add_mutually_exclusive_group(); gd.add_argument("--emu", action="store_true"); gd.add_argument("--device", action="store_true")
+    s.set_defaults(fn=cmd_discover)
+
+    s = sub.add_parser("state"); s.add_argument("run_dir")
+    s.add_argument("action", choices=["list", "add", "remove", "clear"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("--pick", type=int, help="1-based index from `hc discover`")
+    s.add_argument("--tap", help="label or text of the interactive widget")
+    s.add_argument("--tap-id", help="Semantics identifier / resource-id")
+    s.add_argument("--tap-rel", help="relative screen coordinates X,Y (0.0..1.0) for icon-only buttons")
+    s.add_argument("--reset", default="back", help="how to return to base screen: back | tap_again | tap:<label> | none")
+    s.add_argument("--wait-ms", type=int, default=550, help="animation settle delay in ms (default: 550)")
+    s.set_defaults(fn=cmd_state)
+
     s = sub.add_parser("shots"); s.add_argument("run_dir"); s.add_argument("label")
     s.add_argument("--themes", help="comma-separated themes: light, dark, or light,dark")
     s.add_argument("--scroll", nargs="?", const=1, default=0, type=int)
@@ -1949,6 +2516,7 @@ def main():
 
     s = sub.add_parser("brief"); s.add_argument("run_dir"); s.add_argument("label")
     s.add_argument("--compare"); s.add_argument("--no-clip", action="store_true")
+    s.add_argument("--all-states", action="store_true", help="upload all states even if unchanged from kept round")
     s.set_defaults(fn=cmd_brief)
 
     s = sub.add_parser("save"); s.add_argument("run_dir"); s.add_argument("label"); s.add_argument("reply", nargs="?")
@@ -1965,7 +2533,8 @@ def main():
     s.add_argument("--scroll", nargs="?", const=1, default=0, type=int)
     s.add_argument("--resume", action="store_true"); s.add_argument("--stitch", action="store_true")
     s.add_argument("--fast", action="store_true", help="blind A/B compare only (skip scoring pass)")
-    s.add_argument("--kept", help="kept round to compare against in --fast mode")
+    s.add_argument("--kept", help="kept round to compare against")
+    s.add_argument("--all-states", action="store_true", help="upload all states even if unchanged (disables delta token filter)")
     s.add_argument("--no-clip", action="store_true", help="do not copy prompt to clipboard")
     s.add_argument("--lint-path", help="path the free design lint scans (default: lib)")
     s.add_argument("--strict", action="store_true", help="abort before capture while lint finds a suspect")
@@ -2002,8 +2571,10 @@ def main():
 
     s = sub.add_parser("next"); s.add_argument("run_dir"); s.set_defaults(fn=cmd_next)
     s = sub.add_parser("logs"); s.add_argument("run_dir"); s.add_argument("--round"); s.set_defaults(fn=cmd_logs)
-    s = sub.add_parser("compare-html"); s.add_argument("run_dir"); s.add_argument("label")
-    s.add_argument("--kept"); s.add_argument("--embed", action="store_true"); s.add_argument("--open", action="store_true")
+    s = sub.add_parser("compare-html"); s.add_argument("run_dir"); s.add_argument("label", nargs="?")
+    s.add_argument("--kept"); s.add_argument("--summary", action="store_true", help="compare baseline 0 vs last kept + full timeline")
+    s.add_argument("--all-rounds", action="store_true", help="include full progression timeline table")
+    s.add_argument("--embed", action="store_true"); s.add_argument("--open", action="store_true")
     s.set_defaults(fn=cmd_compare_html)
     s = sub.add_parser("status"); s.add_argument("run_dir"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("locate"); s.add_argument("run_dir"); s.add_argument("label"); s.set_defaults(fn=cmd_locate)

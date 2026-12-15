@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # hc - short wrapper for hillclimb.py. No python path, no run-dir repetition.
 #
-#   hc start                 capture + prompt + the one command to run next
-#   hc finish 1 reply-1.txt  save a reply, advance the climb
+#   hc discover                 list interactive Flutter widgets (0 tokens)
+#   hc state add ...            register BottomSheet / Dialog / inline states
+#   hc start                    capture + prompt + the one command to run next
+#   hc finish 1 reply-1.txt     save a reply, advance the climb
 #   hc finish 1 --compare reply-1c.txt
-#   hc next | hc status
-#   hc use .hillclimb/checkout     remember a different run dir
-#   hc raw <anything>              pass straight through to hillclimb.py
+#   hc next | hc status | hc html
+#   hc use .hillclimb/checkout  remember a different run dir
+#   hc raw <anything>           pass straight through to hillclimb.py
 set -euo pipefail
 
 self="${BASH_SOURCE[0]}"
@@ -29,17 +31,20 @@ usage() {
   cat <<'USAGE'
 hc - Flutter UI hillclimb
 
-  hc start                      capture, write the prompt, print the next command
+  hc discover [--emu|--device] [--all]          discover interactive widgets via Accessibility XML (0 tokens)
+  hc state list | add | remove | clear          manage BottomSheet / Dialog / inline UI states
+  hc start                                      capture base + configured states, write prompt, print next command
   hc start --screen "Checkout" --criteria "clarity,layout,spacing"    (first time only)
-  hc start --label final        final score, reusing the last kept captures
-  hc lint [--path lib] [--strict]   free design lint before capturing (0 tokens)
-  hc finish 0 <reply>           the baseline score
-  hc finish <round> --compare <reply>   save the blind comparison -> keep or revert
-  hc finish <round> --skeptic <reply>   contested round: one skeptic follow-up, then keep or revert
-  hc next                       the one command that comes next
-  hc status                     where the climb stands
-  hc use <dir>                  switch run dir (remembered)
-  hc raw <args...>              anything else, passed to hillclimb.py
+  hc start --label final                        final score, reusing the last kept captures
+  hc lint [--path lib] [--strict]               free design lint before capturing (0 tokens)
+  hc finish 0 <reply>                           the baseline score
+  hc finish <round> --compare <reply>           save the blind comparison -> keep or revert
+  hc finish <round> --skeptic <reply>           contested round: one skeptic follow-up, then keep or revert
+  hc next                                       the one command that comes next
+  hc status                                     where the climb stands
+  hc html [round] [--summary] [--embed] [--open]  before/after report (auto-summarizes 0 vs final at end)
+  hc use <dir>                                  switch run dir (remembered)
+  hc raw <args...>                              anything else, passed to hillclimb.py
 
 Run dir: .hillclimb/<screen>  (currently remembered as above)
 USAGE
@@ -63,33 +68,26 @@ case "$verb" in
     printf '%s\n' "$1" > "$state"
     echo "run dir: $1"
     ;;
-  lint)
-    exec "$PY" "$script" lint "$RUN" "$@"
+  lint|discover|state)
+    exec "$PY" "$script" "$verb" "$RUN" "$@"
     ;;
   start|finish|next|status|logs)
     exec "$PY" "$script" "$verb" "$RUN" "$@"
     ;;
   html)
-    # hc html [round] [--kept N] [--embed] [--open]
+    # hc html [round] [--kept N] [--summary] [--all-rounds] [--embed] [--open]
     round=""
     case "${1:-}" in
       ""|--*) ;;
       *) round="$1"; shift ;;
     esac
-    if [ -z "$round" ]; then
-      round="$("$PY" - "$RUN" <<'PYX'
-import os, sys
-base = os.path.join(sys.argv[1], "rounds")
-labels = [d for d in (os.listdir(base) if os.path.isdir(base) else [])
-          if d[:1].isdigit() and os.path.exists(os.path.join(base, d, "verdict.json"))]
-labels.sort(key=lambda s: (int(''.join(c for c in s if c.isdigit()) or 0), s))
-print(labels[-1] if labels else "")
-PYX
-)"
+    if [ -n "$round" ]; then
+      echo "building the review page for round $round"
+      exec "$PY" "$script" compare-html "$RUN" "$round" "$@"
+    else
+      echo "building the review page"
+      exec "$PY" "$script" compare-html "$RUN" "$@"
     fi
-    [ -n "$round" ] || { echo "hc html <round>   (no rounds yet: run hc start)" >&2; exit 2; }
-    echo "building the review page for round $round"
-    exec "$PY" "$script" compare-html "$RUN" "$round" "$@"
     ;;
   raw)
     exec "$PY" "$script" "$@"

@@ -45,7 +45,7 @@ def make_run(tmp, screen="Checkout", criteria="clarity,layout", themes="light,da
     os.makedirs(run, exist_ok=True)
     hc.dump(os.path.join(run, "config.json"), {
         "screen": screen, "criteria": criteria.split(","), "rounds": 4,
-        "themes": themes.split(","), "settled": [], "created": hc.now(),
+        "themes": themes.split(","), "states": [], "settled": [], "created": hc.now(),
     })
     return run
 
@@ -250,7 +250,7 @@ class M3Pairwise(Fixture):
         make_shots(self.run, "2", rgb=(40, 50, 60))
         code, out = run_cli("start", self.run, "--golden")
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.load("rounds", "2", "mapping.json"), {"A": "kept", "B": "new"})
+        self.assertEqual(self.load("rounds", "2", "mapping.json")["A"], "kept")
         code, out = run_cli("finish", self.run, "2", "--compare", self.write("c2.txt", compare_reply("B")))
         self.assertEqual(code, 0, out)
         self.assertIn("keep", out.lower())
@@ -297,7 +297,7 @@ class M4RegressionGate(Fixture):
         code, out = self._round_one(reply, "reg.txt")
         self.assertNotEqual(code, 0)
         self.assertIn("revert", out.lower())
-        self.assertIn("overlaps content", out)  # every regression printed verbatim
+        self.assertIn("overlaps content", out)
         self.assertFalse(self.exists("rounds", "1", "skeptic-prompt.md"))
 
     def test_regression_in_kept_capture_does_not_block(self):
@@ -514,9 +514,6 @@ class ApiGuard(unittest.TestCase):
     def test_openai_allowed_when_orchestrator_is_gemini(self):
         old = self._with_orch("gemini")
         try:
-            # Different family: the guard must not fire. No key set, so the call
-            # stops at the key check instead of the family guard - exit 2 either
-            # way, but the refusal message must be absent (die() writes stderr).
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
                 with self.assertRaises(SystemExit):
@@ -525,6 +522,147 @@ class ApiGuard(unittest.TestCase):
             self.assertIn("OPENAI_API_KEY", err.getvalue())
         finally:
             self._restore(old)
+
+
+# ---------- M8: hc discover & interactive states ----------
+
+SAMPLE_FLUTTER_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]" clickable="false">
+    <node index="1" text="" resource-id="status_bar" bounds="[0,0][1080,60]" clickable="true" />
+    <node index="2" text="" resource-id="btn_filter_sheet" content-desc="Filters" bounds="[860,120][1040,216]" clickable="true" />
+    <node index="3" text="" resource-id="" content-desc="Show Details" bounds="[40,400][500,520]" clickable="true" />
+    <node index="4" text="" resource-id="" content-desc="" bounds="[920,2000][1040,2120]" clickable="true" />
+    <node index="5" text="" resource-id="nav_bar" bounds="[0,2340][1080,2400]" clickable="true" />
+  </node>
+</hierarchy>
+"""
+
+
+class M8DiscoverAndStates(Fixture):
+    def test_discover_parses_flutter_semantics_and_filters_chrome(self):
+        xml_path = self.write("ui.xml", SAMPLE_FLUTTER_XML)
+        code, out = run_cli("discover", self.run, "--xml-file", xml_path)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.exists("discovered.json"))
+        disc = self.load("discovered.json")
+        # Status bar (y=30/2400=0.0125) and nav bar (y=2370/2400=0.9875) excluded by default
+        self.assertEqual(disc["count"], 3)
+        elems = disc["elements"]
+        self.assertEqual(elems[0]["tap_type"], "id")
+        self.assertEqual(elems[0]["target"], "btn_filter_sheet")
+        self.assertEqual(elems[1]["tap_type"], "label")
+        self.assertEqual(elems[1]["target"], "Show Details")
+        self.assertEqual(elems[2]["tap_type"], "rel")
+        self.assertEqual(elems[2]["rel"], [0.9074, 0.8583])
+
+    def test_state_add_from_pick_and_manage_lifecycle(self):
+        xml_path = self.write("ui.xml", SAMPLE_FLUTTER_XML)
+        run_cli("discover", self.run, "--xml-file", xml_path)
+
+        code, out = run_cli("state", self.run, "add", "Filter Sheet", "--pick", "1", "--reset", "back")
+        self.assertEqual(code, 0, out)
+        code, out = run_cli("state", self.run, "add", "Details Card", "--pick", "2", "--reset", "tap_again")
+        self.assertEqual(code, 0, out)
+
+        cfg = self.load("config.json")
+        self.assertEqual(len(cfg["states"]), 2)
+        self.assertEqual(cfg["states"][0]["name"], "filter-sheet")
+        self.assertEqual(cfg["states"][0]["tap"], "btn_filter_sheet")
+        self.assertEqual(cfg["states"][1]["name"], "details-card")
+        self.assertEqual(cfg["states"][1]["reset"], "tap_again")
+
+        code, out = run_cli("state", self.run, "list")
+        self.assertEqual(code, 0, out)
+        self.assertIn("filter-sheet", out)
+        self.assertIn("details-card", out)
+
+        code, out = run_cli("state", self.run, "remove", "filter-sheet")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.load("config.json")["states"]), 1)
+
+        code, out = run_cli("state", self.run, "clear")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.load("config.json")["states"]), 0)
+
+    def test_phantom_guard_detects_change_in_state_image_only(self):
+        make_shots(self.run, "0")
+        write_png(os.path.join(self.run, "shots", "0", "light", "state-filter-sheet.png"), rgb=(10, 10, 10))
+        write_png(os.path.join(self.run, "shots", "0", "dark", "state-filter-sheet.png"), rgb=(15, 15, 15))
+        run_cli("start", self.run, "--golden")
+        run_cli("finish", self.run, "0", self.write("r0.txt", score_reply()))
+
+        # Base screen.png identical to round 0, ONLY state-filter-sheet.png changed
+        make_shots(self.run, "1")
+        write_png(os.path.join(self.run, "shots", "1", "light", "state-filter-sheet.png"), rgb=(200, 40, 40))
+        write_png(os.path.join(self.run, "shots", "1", "dark", "state-filter-sheet.png"), rgb=(15, 15, 15))
+        code, out = run_cli("start", self.run, "--golden")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("PHANTOM", out)
+
+
+# ---------- M9: delta token filter for multi-state blind comparison ----------
+
+class M9DeltaUploadFilter(Fixture):
+    def _setup_two_states(self):
+        make_shots(self.run, "0")
+        write_png(os.path.join(self.run, "shots", "0", "light", "state-sheet.png"), rgb=(20, 20, 20))
+        write_png(os.path.join(self.run, "shots", "0", "dark", "state-sheet.png"), rgb=(25, 25, 25))
+        run_cli("start", self.run, "--golden")
+        run_cli("finish", self.run, "0", self.write("r0.txt", score_reply()))
+
+        # Round 1: base screens unchanged, ONLY light/state-sheet.png changed
+        make_shots(self.run, "1")
+        write_png(os.path.join(self.run, "shots", "1", "light", "state-sheet.png"), rgb=(240, 20, 20))
+        write_png(os.path.join(self.run, "shots", "1", "dark", "state-sheet.png"), rgb=(25, 25, 25))
+
+    def test_delta_filter_stages_only_changed_images_by_default(self):
+        self._setup_two_states()
+        code, out = run_cli("start", self.run, "--golden")
+        self.assertEqual(code, 0, out)
+        self.assertIn("staged 1/4 changed capture(s)", out)
+        staged_a = os.listdir(os.path.join(self.run, "upload", "1", "A"))
+        self.assertEqual(staged_a, ["light_state-sheet.png"])
+        mapping = self.load("rounds", "1", "mapping.json")
+        self.assertEqual(mapping["staged_count"], 1)
+        self.assertEqual(mapping["skipped_unchanged"], 3)
+
+    def test_all_states_flag_disables_delta_filter(self):
+        self._setup_two_states()
+        code, out = run_cli("start", self.run, "--golden", "--all-states")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("skipped", out)
+        staged_a = os.listdir(os.path.join(self.run, "upload", "1", "A"))
+        self.assertEqual(len(staged_a), 4)
+
+
+# ---------- M10: upgraded HTML report (summary mode + progression timeline + multi-state) ----------
+
+class M10SummaryHtmlReport(Fixture):
+    def test_summary_report_compares_baseline_to_final_with_timeline(self):
+        make_shots(self.run, "0")
+        write_png(os.path.join(self.run, "shots", "0", "light", "state-dialog.png"), rgb=(10, 10, 10))
+        run_cli("start", self.run, "--golden")
+        run_cli("finish", self.run, "0", self.write("r0.txt", score_reply("clarity,layout", 5)))
+
+        make_shots(self.run, "1", rgb=(50, 60, 70))
+        write_png(os.path.join(self.run, "shots", "1", "light", "state-dialog.png"), rgb=(90, 90, 90))
+        run_cli("start", self.run, "--golden")
+        run_cli("finish", self.run, "1", "--compare", self.write("c1.txt", compare_reply("A")))
+
+        run_cli("start", self.run, "--label", "final")
+        run_cli("finish", self.run, "final", self.write("rf.txt", score_reply("clarity,layout", 9)))
+
+        # Calling compare-html with no label after final automatically generates review-summary.html
+        code, out = run_cli("compare-html", self.run)
+        self.assertEqual(code, 0, out)
+        summary_path = os.path.join(self.run, "review-summary.html")
+        self.assertTrue(os.path.exists(summary_path))
+        html = open(summary_path, encoding="utf-8").read()
+        self.assertIn("Full Climb Summary", html)
+        self.assertIn("Progression Timeline", html)
+        self.assertIn("State: dialog", html)
+        self.assertIn("+4", html)
 
 
 # ---------- entry point ----------
