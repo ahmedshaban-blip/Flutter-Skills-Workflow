@@ -238,27 +238,67 @@ def _prepare_upload_dir(src_dir, dst_dir, max_side=1100, only_rels=None):
 
 
 def _make_diff_heatmap(old_path, new_path, out_path):
-    """Generate a visual pixel-diff heatmap highlighting changes in red."""
+    """Generate a 2-color directional pixel-diff heatmap (Red = old/removed, Cyan = new/added).
+
+    Masks out OS status bar (top 4%) and navigation bar (bottom 5%) so clock/battery ticks
+    do not pollute the diff. Returns (ok: bool, changed_pct: float).
+    """
     if not _has_pillow():
-        return False
+        return False, 0.0
     try:
         from PIL import Image, ImageChops
         a = Image.open(old_path).convert("RGB")
         b = Image.open(new_path).convert("RGB")
         if a.size != b.size:
             b = b.resize(a.size, Image.BILINEAR)
-        diff = ImageChops.difference(a, b)
-        gray_diff = diff.convert("L")
-        # Threshold > 12 to ignore minor anti-aliasing/compression noise
-        mask = gray_diff.point(lambda p: 210 if p > 12 else 0)
-        dimmed = a.convert("L").point(lambda p: int(p * 0.45)).convert("RGB")
-        red_overlay = Image.new("RGB", a.size, (255, 59, 48))
-        out = Image.composite(red_overlay, dimmed, mask)
+        w, h = a.size
+
+        ga = a.convert("L")
+        gb = b.convert("L")
+        gray_diff = ImageChops.difference(a, b).convert("L")
+        changed_mask = gray_diff.point(lambda p: 255 if p > 14 else 0)
+
+        # Mask OS status bar (~4% top) and system nav bar (~5% bottom)
+        top_y = int(h * 0.04)
+        bot_y = int(h * 0.95)
+        if bot_y > top_y and h >= 64:
+            changed_mask.paste(0, (0, 0, w, top_y))
+            changed_mask.paste(0, (0, bot_y, w, h))
+            active_pixels = max(1, w * (bot_y - top_y))
+        else:
+            active_pixels = max(1, w * h)
+
+        changed_pixels = changed_mask.histogram()[255]
+        changed_pct = round((changed_pixels / active_pixels) * 100.0, 1)
+
+        # Detect light vs dark theme so "old foreground" vs "new foreground" maps cleanly
+        sample = ga.resize((32, 32), Image.BILINEAR).tobytes()
+        is_light = (sum(sample) / len(sample)) >= 128
+
+        brighter_in_new = ImageChops.subtract(gb, ga)
+        brighter_in_old = ImageChops.subtract(ga, gb)
+        old_raw, new_raw = (brighter_in_new, brighter_in_old) if is_light else (brighter_in_old, brighter_in_new)
+
+        # Soft ~45% alpha overlays over a 68%-brightness grayscale base so text stays legible
+        old_alpha = ImageChops.multiply(changed_mask, old_raw.point(lambda p: 115 if p > 10 else 0))
+        new_alpha = ImageChops.multiply(changed_mask, new_raw.point(lambda p: 120 if p > 10 else 0))
+
+        # Hue-only changes (same luminance) default to the new-content cyan highlight
+        either = ImageChops.lighter(old_alpha, new_alpha).point(lambda p: 255 if p > 0 else 0)
+        hue_only = ImageChops.subtract(changed_mask, either).point(lambda p: 110 if p > 0 else 0)
+        new_alpha = ImageChops.lighter(new_alpha, hue_only)
+
+        dimmed = gb.point(lambda p: int(p * 0.68)).convert("RGB")
+        red_layer = Image.new("RGB", (w, h), (255, 75, 75))
+        cyan_layer = Image.new("RGB", (w, h), (0, 215, 190))
+
+        out = Image.composite(red_layer, dimmed, old_alpha)
+        out = Image.composite(cyan_layer, out, new_alpha)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         out.save(out_path, optimize=True)
-        return True
+        return True, changed_pct
     except Exception:
-        return False
+        return False, 0.0
 
 
 # ---------- plan & settle ----------
@@ -2172,7 +2212,7 @@ def cmd_lint(args):
         die(f"lint --strict: {len(suspects)} suspect(s); fix them before capturing", 1)
 
 
-# ---------- reporting views (logs + compare-html with Summary Mode, Timeline & Multi-State Gallery) ----------
+# ---------- reporting views (logs + compare-html with Summary Mode, Timeline & Interactive Comparator) ----------
 
 def round_rows(root):
     base = os.path.join(root, "rounds")
@@ -2304,8 +2344,9 @@ h3 { font-size: 15px; margin: 18px 0 8px; color: #d5dae3; }
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
 .grid.cols3 { grid-template-columns: repeat(3, 1fr); }
 figure { margin: 0; background: #171a21; border: 1px solid #252a34; border-radius: 10px; overflow: hidden; }
-figure img { display: block; width: 100%; height: auto; background: #000; cursor: zoom-in; }
-figcaption { padding: 8px 10px; font-size: 12px; color: #9aa3b2; border-bottom: 1px solid #252a34; display: flex; justify-content: space-between; }
+figure img { display: block; width: 100%; height: auto; background: #000; }
+figure img.lb-zoomable { cursor: zoom-in; }
+figcaption { padding: 8px 10px; font-size: 12px; color: #9aa3b2; border-bottom: 1px solid #252a34; display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; background: #171a21; border-radius: 10px; overflow: hidden; }
 th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid #252a34; vertical-align: top; }
 th { color: #9aa3b2; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; background: #13161c; }
@@ -2317,6 +2358,27 @@ th { color: #9aa3b2; font-weight: 600; font-size: 12px; text-transform: uppercas
 .card { background: #171a21; border: 1px solid #252a34; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
 .card b { color: #fff; } .where { color: #8d96a5; font-size: 13px; margin-top: 4px; }
 .badge-state { background: #222938; color: #8ab4f8; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+.cmp-tabs { display: inline-flex; gap: 4px; }
+.cmp-tab { background: #23272f; color: #c2c9d4; border: 1px solid #323846; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
+.cmp-tab.active { background: #2d5be3; border-color: #4c78f5; color: #fff; }
+.cmp-pct { font-size: 11px; color: #9aa3b2; }
+.cmp-pane { display: none; position: relative; }
+.cmp-pane.active { display: block; }
+.cmp-slider-wrap { position: relative; overflow: hidden; user-select: none; }
+.cmp-slider-wrap .cmp-before { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0); pointer-events: none; }
+.cmp-divider { position: absolute; top: 0; bottom: 0; left: var(--pos, 50%); width: 2px; background: #fff; box-shadow: 0 0 8px rgba(0,0,0,.85); pointer-events: none; transform: translateX(-1px); }
+.cmp-divider::after { content: "◀ ▶"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(15,17,21,.9); color: #fff; border: 1px solid #fff; border-radius: 999px; font-size: 10px; padding: 3px 6px; white-space: nowrap; }
+.cmp-range { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; z-index: 3; }
+.cmp-tag { position: absolute; top: 8px; padding: 2px 7px; border-radius: 5px; font-size: 10px; font-weight: 700; background: rgba(15,17,21,.78); color: #fff; pointer-events: none; z-index: 2; }
+.cmp-tag.left { left: 8px; } .cmp-tag.right { right: 8px; }
+.cmp-hold-wrap { position: relative; cursor: pointer; user-select: none; }
+.cmp-hold-wrap .cmp-hold-before { display: none; }
+.cmp-hold-wrap.showing-before .cmp-hold-after { display: none; }
+.cmp-hold-wrap.showing-before .cmp-hold-before { display: block; }
+.cmp-hold-hint { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); background: rgba(15,17,21,.82); color: #e8eaee; padding: 3px 10px; border-radius: 999px; font-size: 11px; pointer-events: none; }
+.diff-legend { display: flex; gap: 12px; padding: 6px 10px; font-size: 11px; color: #9aa3b2; background: #13161c; border-top: 1px solid #252a34; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+.dot-old { background: #ff4b4b; } .dot-new { background: #00d7be; }
 #lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.88); z-index: 9999; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out; }
 #lightbox.open { display: flex; }
 #lightbox img { max-width: 95vw; max-height: 92vh; border-radius: 8px; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
@@ -2325,11 +2387,36 @@ th { color: #9aa3b2; font-weight: 600; font-size: 12px; text-transform: uppercas
 LIGHTBOX_JS = """
 <div id="lightbox" onclick="this.classList.remove('open')"><img id="lb-img" src="" alt="zoom"></div>
 <script>
-document.querySelectorAll('figure img').forEach(img => {
+document.querySelectorAll('figure img.lb-zoomable').forEach(img => {
   img.addEventListener('click', () => {
     document.getElementById('lb-img').src = img.src;
     document.getElementById('lightbox').classList.add('open');
   });
+});
+document.querySelectorAll('.cmp-card').forEach(card => {
+  const tabs = card.querySelectorAll('.cmp-tab');
+  const panes = card.querySelectorAll('.cmp-pane');
+  tabs.forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.mode;
+      tabs.forEach(t => t.classList.toggle('active', t === btn));
+      panes.forEach(p => p.classList.toggle('active', p.dataset.mode === mode));
+    });
+  });
+  const range = card.querySelector('.cmp-range');
+  const wrap = card.querySelector('.cmp-slider-wrap');
+  if (range && wrap) {
+    range.addEventListener('input', () => wrap.style.setProperty('--pos', range.value + '%'));
+  }
+  const hold = card.querySelector('.cmp-hold-wrap');
+  if (hold) {
+    const showBefore = () => hold.classList.add('showing-before');
+    const showAfter = () => hold.classList.remove('showing-before');
+    hold.addEventListener('pointerdown', showBefore);
+    hold.addEventListener('pointerup', showAfter);
+    hold.addEventListener('pointerleave', showAfter);
+    hold.addEventListener('pointercancel', showAfter);
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.getElementById('lightbox').classList.remove('open');
@@ -2394,7 +2481,8 @@ def cmd_compare_html(args):
     new_imgs = dict(_collect_images(os.path.join(root, "shots", target_label)))
     old_imgs = dict(_collect_images(os.path.join(root, "shots", kept))) if kept else {}
     pairs = sorted(set(new_imgs) | set(old_imgs))
-    has_diff = bool(kept) and _has_pillow()
+    has_cmp = bool(kept)
+    has_pillow = _has_pillow()
 
     parts = [f"<!doctype html><meta charset='utf-8'><title>{_esc(title_text)}</title><style>{CSS}</style>"]
     parts.append(f"<h1>{_esc(title_text)}</h1>")
@@ -2459,31 +2547,69 @@ def cmd_compare_html(args):
                 return "data:image/png;base64," + base64.b64encode(fh.read()).decode("ascii")
         return os.path.relpath(fpath, os.path.dirname(html_path)).replace(os.sep, "/")
 
-    grid_cls = "grid cols3" if has_diff else "grid"
+    grid_cls = "grid cols3" if has_cmp else "grid"
     parts.append("<h2>Captures (Base Screen &amp; Interactive States)</h2>")
     for rel in pairs:
         theme_name, kind_name = _format_capture_title(rel)
         parts.append(f"<h3><span class='badge-state'>{_esc(theme_name)}</span> &nbsp;{_esc(kind_name)} <span class='where'>({_esc(rel)})</span></h3>")
         parts.append(f"<div class='{grid_cls}'>")
-        for lbl, store in ((f"round {kept}" if kept else "kept", old_imgs), (f"round {target_label}", new_imgs)):
-            if rel in store:
+        old_src = img_src(old_imgs[rel]) if rel in old_imgs else None
+        new_src = img_src(new_imgs[rel]) if rel in new_imgs else None
+
+        for lbl, src_val in ((f"round {kept}" if kept else "kept", old_src), (f"round {target_label}", new_src)):
+            if src_val:
                 parts.append(f"<figure><figcaption><span>{_esc(lbl)}</span><span>{_esc(kind_name)}</span></figcaption>"
-                             f"<img src='{_esc(img_src(store[rel]))}' alt='{_esc(lbl)} {_esc(rel)}'></figure>")
+                             f"<img class='lb-zoomable' src='{_esc(src_val)}' alt='{_esc(lbl)} {_esc(rel)}'></figure>")
             else:
                 parts.append(f"<figure><figcaption><span>{_esc(lbl)}</span><span>{_esc(kind_name)}</span></figcaption>"
                              f"<div style='padding:40px;text-align:center;color:#8d96a5'>not captured</div></figure>")
-        if has_diff:
-            if rel in old_imgs and rel in new_imgs:
-                diff_tag = f"{kept}-vs-{target_label}" if is_summary else target_label
-                diff_out = os.path.join(root, ".diff_cache", diff_tag, rel.replace(os.sep, "_").replace("/", "_"))
-                if _make_diff_heatmap(old_imgs[rel], new_imgs[rel], diff_out):
-                    parts.append(f"<figure><figcaption><span>diff heatmap</span><span>changed pixels in red</span></figcaption>"
-                                 f"<img src='{_esc(img_src(diff_out))}' alt='diff {_esc(rel)}'></figure>")
-                else:
-                    parts.append("<figure><figcaption>diff heatmap</figcaption>"
-                                 "<div style='padding:40px;text-align:center;color:#8d96a5'>diff unavailable</div></figure>")
+
+        if has_cmp:
+            if old_src and new_src:
+                diff_src = None
+                pct_badge = ""
+                if has_pillow:
+                    diff_tag = f"{kept}-vs-{target_label}" if is_summary else target_label
+                    diff_out = os.path.join(root, ".diff_cache", diff_tag, rel.replace(os.sep, "_").replace("/", "_"))
+                    ok, pct = _make_diff_heatmap(old_imgs[rel], new_imgs[rel], diff_out)
+                    if ok:
+                        diff_src = img_src(diff_out)
+                        pct_badge = f"<span class='cmp-pct'>{pct}% changed</span>"
+
+                diff_tab = "<button type='button' class='cmp-tab' data-mode='diff'>Diff</button>" if diff_src else ""
+                parts.append("<figure class='cmp-card'><figcaption>"
+                             "<span class='cmp-tabs'>"
+                             "<button type='button' class='cmp-tab active' data-mode='slider'>Slider</button>"
+                             "<button type='button' class='cmp-tab' data-mode='hold'>Hold</button>"
+                             f"{diff_tab}</span>{pct_badge}</figcaption>")
+                # Mode 1: Interactive Curtain Slider
+                parts.append("<div class='cmp-pane active' data-mode='slider'>"
+                             "<div class='cmp-slider-wrap' style='--pos:50%'>"
+                             f"<img src='{_esc(new_src)}' alt='after {_esc(rel)}'>"
+                             f"<img class='cmp-before' src='{_esc(old_src)}' alt='before {_esc(rel)}'>"
+                             "<div class='cmp-divider'></div>"
+                             f"<span class='cmp-tag left'>Before (r{_esc(kept)})</span>"
+                             f"<span class='cmp-tag right'>After (r{_esc(target_label)})</span>"
+                             "<input type='range' class='cmp-range' min='0' max='100' value='50' aria-label='Before/After slider'>"
+                             "</div></div>")
+                # Mode 2: Hold-to-peek Before/After toggle
+                parts.append("<div class='cmp-pane' data-mode='hold'>"
+                             "<div class='cmp-hold-wrap'>"
+                             f"<img class='cmp-hold-after' src='{_esc(new_src)}' alt='after {_esc(rel)}'>"
+                             f"<img class='cmp-hold-before' src='{_esc(old_src)}' alt='before {_esc(rel)}'>"
+                             "<span class='cmp-hold-hint'>Press &amp; hold to view Before</span>"
+                             "</div></div>")
+                # Mode 3: 2-Color Directional Diff Heatmap (status/nav masked)
+                if diff_src:
+                    parts.append("<div class='cmp-pane' data-mode='diff'>"
+                                 f"<img class='lb-zoomable' src='{_esc(diff_src)}' alt='diff {_esc(rel)}'>"
+                                 "<div class='diff-legend'>"
+                                 "<span><span class='dot dot-old'></span>Old / moved from</span>"
+                                 "<span><span class='dot dot-new'></span>New / moved to</span>"
+                                 "</div></div>")
+                parts.append("</figure>")
             else:
-                parts.append("<figure><figcaption>diff heatmap</figcaption>"
+                parts.append("<figure><figcaption>compare</figcaption>"
                              "<div style='padding:40px;text-align:center;color:#8d96a5'>no pair</div></figure>")
         parts.append("</div>")
 

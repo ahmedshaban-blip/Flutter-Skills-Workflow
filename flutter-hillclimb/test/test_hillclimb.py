@@ -677,7 +677,7 @@ class M9DeltaUploadFilter(Fixture):
         self.assertEqual(len(staged_a), 4)
 
 
-# ---------- M10: upgraded HTML report + html.escape safety ----------
+# ---------- M10: upgraded HTML report + interactive slider + 2-color diff ----------
 
 class M10SummaryHtmlReport(Fixture):
     def test_summary_report_compares_baseline_to_final_and_escapes_html(self):
@@ -712,9 +712,31 @@ class M10SummaryHtmlReport(Fixture):
         self.assertIn("Progression Timeline", html_text)
         self.assertIn("State: dialog", html_text)
         self.assertIn("+4", html_text)
+        # Interactive 3-mode comparator (Slider + Hold + Diff)
+        self.assertIn("cmp-range", html_text)
+        self.assertIn("cmp-hold-wrap", html_text)
         # Verify HTML tags in reviewer output were escaped
         self.assertIn("&lt;BottomSheet&gt;", html_text)
         self.assertNotIn("Needs <BottomSheet>", html_text)
+
+    def test_diff_heatmap_masks_status_bar_noise(self):
+        if not hc._has_pillow():
+            self.skipTest("Pillow not installed")
+        from PIL import Image
+        a_path = os.path.join(self.tmp, "a.png")
+        b_path = os.path.join(self.tmp, "b.png")
+        out_path = os.path.join(self.tmp, "diff.png")
+        im_a = Image.new("RGB", (100, 200), (240, 240, 240))
+        im_b = Image.new("RGB", (100, 200), (240, 240, 240))
+        # Modify only top status bar (y=0..6, < 4% of 200=8)
+        for x in range(100):
+            for y in range(6):
+                im_b.putpixel((x, y), (20, 20, 20))
+        im_a.save(a_path)
+        im_b.save(b_path)
+        ok, pct = hc._make_diff_heatmap(a_path, b_path, out_path)
+        self.assertTrue(ok)
+        self.assertEqual(pct, 0.0)
 
 
 # ---------- M11: mocked integration test for _capture_interactive_states ----------
