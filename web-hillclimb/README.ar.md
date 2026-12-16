@@ -1,75 +1,44 @@
 # web-hillclimb
 
-تحسين صفحة أو واجهة Web على دورات قابلة للرجوع، باستخدام screenshots من Chromium عبر Playwright. نفس منطق التقييم المستقل، قياس ضوضاء المُحكِّم، المقارنة العمياء A/B، وقرار `keep` أو `revert` — ويعمل مع HTML/CSS/JS أو React أو Next.js أو Vue أو Svelte وغيرها.
+تحسين صفحة أو واجهة Web على دورات قابلة للرجوع، باستخدام لقطات شاشة من Chromium عبر Playwright — ويعمل مع أي Framework (React.js، Next.js، Vue، Svelte، Astro، Angular، أو HTML/CSS/JS عادي). نفس المنهجية الصارمة لـ `flutter-hillclimb`: فحص تصميم مجاني (0 توكن)، اكتشاف وتصوير العناصر التفاعلية (Modals / Drawers / Dropdowns / Tabs)، مقارنة عمياء A/B متناوبة، متابعة skeptic، وتقرير HTML تفاعلي (Slider + Hold + 2-Color Diff).
 
-## الفكرة في 6 خطوات
+## الفكرة في 7 خطوات
 
-1. شغّل مشروع الويب محليًا وافتح الصفحة/الحالة المطلوبة على URL ثابت.
-2. `web-hillclimb` يلتقط الصفحة تلقائيًا على أحجام desktop وmobile، وبالثيمين الفاتح والداكن.
-3. ترفع الصور وبرومبت التقييم لشات منفصل، لا يرى الكود أو التغييرات.
-4. تحفظ الرد؛ السكربت يتحقق من JSON والدرجات ويحسب النتيجة.
-5. تعدّل التصميم وتلتقط الجولة التالية، ثم تطلب مقارنة عمياء A/B بترتيب عشوائي.
-6. السكربت يطبع `PASS -> keep` أو `FAIL -> revert`.
-
-**قاعدة keep:** لا تُقبل الجولة إلا إذا فضّل المُحكِّم النسخة الجديدة ولم يهبط أي معيار بأكثر من هامش الضوضاء. `same` أو التعادل = revert. الضوضاء تُقاس بتقييم خط الأساس مرتين.
+1. شغّل مشروع الويب محليًا (`npm run dev`) على URL ثابت.
+2. (اختياري) شغّل `hc discover` لاكتشاف الأزرار والعناصر التفاعلية بـ 0 توكن، وسجّل أي Modal أو Drawer أو Tab بـ `hc state add`.
+3. `hc start` يشغّل فحص التصميم المجاني (`lint`)، يلتقط `desktop` و `mobile` بالثيمين الفاتح والداكن مع كل الحالات التفاعلية، ويجهز البرومبت في الحافظة (Clipboard).
+4. في البيزلاين (`round 0`): المُحكِّم يرجّع **سكور كامل** وملاحظات بأدلة. في كل دور بعده (`rounds >= 1`): **مقارنة أعمى A/B فقط** (مع رفع الصور المتغيرة + سياق الصفحة الأساسية فقط لتوفير التوكنز).
+5. الجهات تتبدّل تلقائيًا كل دور (الأدوار الفردية: الجديد في `A`؛ الزوجية: الجديد في `B`)، والسكربت يراقب انحياز الموضع (`position bias`) ويمنع الجولات الوهمية (`PHANTOM`).
+6. السكربت يطبع `PASS -> keep` أو `FAIL -> revert` (مع جولة `skeptic` للجولات المتنازع عليها فقط).
+7. في النهاية (اختياري): تقييم نهائي (`--label final`) وتقرير `review-summary.html` يقارن البداية بالنهاية مع خط سير الجولات ومقارن Slider تفاعلي.
 
 ## المتطلبات
 
-- Python 3.9+، Node.js 18+.
-- Playwright مثبت داخل مشروع الويب: `npm install -D playwright && npx playwright install chromium`.
-- مشروع الويب يعمل محليًا ويمكن فتحه من URL مثل `http://localhost:3000`.
-- Pillow اختياري لتصغير الصور وإنشاء heatmap.
+- Python 3.9+ و Node.js 18+.
+- Playwright داخل مشروع الويب (مرة واحدة): `npm install -D playwright && npx playwright install chromium`.
+- Pillow اختياري (موصى به لتصغير الصور، خريطة الفروقات بلونين، ونسبة التغيير).
 
-## الاستخدام
+## الاستخدام السريع
 
 ```sh
-# من جذر مشروع الويب، مرة واحدة فقط:
-npm install -D playwright
-npx playwright install chromium
-
-# أول جولة: URL، اسم الصفحة، ومعايير ثابتة للجولة كلها
-python3 /path/to/web-hillclimb/scripts/hillclimb.py start .web-hillclimb/home \
-  --url http://localhost:3000 \
-  --screen "Home page" \
+# 1) أول مرة: تهيئة الصفحة والمعايير
+hc start --url "http://localhost:3000" --screen "Home page" \
   --criteria "visual-hierarchy,responsive-layout,readability" \
   --viewports desktop,mobile --themes light,dark
 
-# بعد تعديل التصميم:
-python3 /path/to/web-hillclimb/scripts/hillclimb.py start .web-hillclimb/home
+# 2) اكتشاف وتسجيل Modal أو Drawer أو Tab (0 توكن)
+hc discover
+hc state add "filter-modal" --pick 1 --reset escape
+hc state add "mobile-menu" --pick 2 --viewports mobile --reset escape
+
+# 3) بعد كل تعديل في التصميم
+hc start
+hc finish 1 --compare --clip
+
+# 4) في النهاية: تقييم نهائي + تقرير المقارنة الكاملة
+hc start --label final
+hc finish final --clip
+hc html --open
 ```
 
-الأمر `start` يلتقط الصور، يجهز البرومبت، ويطبع الخطوة التالية. افتح شاتًا جديدًا مع الصور، ألصق البرومبت، واحفظ الرد:
-
-```sh
-python3 /path/to/web-hillclimb/scripts/hillclimb.py finish .web-hillclimb/home 0 reply-0.txt
-python3 /path/to/web-hillclimb/scripts/hillclimb.py start .web-hillclimb/home --label 0b
-python3 /path/to/web-hillclimb/scripts/hillclimb.py finish .web-hillclimb/home 0b reply-0b.txt
-python3 /path/to/web-hillclimb/scripts/hillclimb.py start .web-hillclimb/home
-python3 /path/to/web-hillclimb/scripts/hillclimb.py finish .web-hillclimb/home 1 reply-1.txt
-python3 /path/to/web-hillclimb/scripts/hillclimb.py finish .web-hillclimb/home 1 --compare reply-1c.txt
-```
-
-اختصارات `hc` و`hc.cmd` موجودة، و`hc-install.sh` يثبت wrapper على PATH. راجع `START-HERE.ar.md`.
-
-## أوامر مفيدة
-
-- `start` / `finish`: التقاط الصور، إنشاء البرومبت، حفظ الرد واستكمال الدورة.
-- `shots`: التقاط يدوي للصور. يدعم `--viewports desktop,tablet,mobile` و`--full-page`.
-- `preflight`: فحص استدلالي سريع لملفات HTML/CSS/JS/TS/Vue/Svelte؛ ليس بديلًا عن الاختبارات.
-- `logs`, `status`, `next`: متابعة الأدوار والنتائج.
-- `compare-html`: تقرير before/after مع درجات وملاحظات وheatmap.
-- `settle`: تسجيل قرار تصميم متفق عليه كي لا يعيد المُحكِّم اقتراح عكسه.
-
-## مجلد الجولة
-
-```text
-.web-hillclimb/<page>/
-  config.json
-  noise.json
-  rounds/<label>/{prompt.md,reply.txt,verdict.json,...}
-  shots/<label>/<theme>/<viewport>.png
-  shots/<label>/manifest.json
-  upload/<label>/
-```
-
-أضف `.web-hillclimb/` إلى `.gitignore`. لا ترفع لقطات فيها بيانات خاصة. استخدم نفس URL، المحتوى، الخطوط، المتصفح، الثيمات، وأحجام العرض في كل الجولات. راجع `references/capture.md` و`references/behavior-pass.md`.
+أضف `.web-hillclimb/` إلى `.gitignore`. يعمل `hc` على macOS/Linux و `hc.cmd` مباشرة على Windows CMD/PowerShell.

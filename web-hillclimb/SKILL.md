@@ -1,70 +1,96 @@
 ---
 name: web-hillclimb
-description: Improve one web page or UI flow in reversible rounds using Playwright screenshots, independent screenshot reviews, noise measurement, and blind A/B comparison. Works across HTML/CSS/JS, React, Next.js, Vue, Svelte, and other browser-served frontend stacks. Use for visual and responsive UI iteration, not ordinary backend work or code refactors.
+description: Improve one web page or UI flow in reversible rounds using Playwright Chromium screenshots, independent screenshot reviews, interactive DOM state capture (modals, drawers, dropdowns, tabs), 0-token design lint, and blind A/B comparison. Works across React, Next.js, Vue, Svelte, Astro, Angular, and vanilla HTML/CSS/JS. Use for visual and responsive UI iteration, not ordinary backend work or code refactors.
 ---
 
 # Web UI hillclimb
 
-A framework-agnostic loop. The app runs in the user's project; Playwright opens its URL and captures fixed browser viewports. A separate review chat sees only screenshots and a brief. The local Python script validates replies, measures reviewer noise, randomizes A/B identity, and decides keep or revert. The agent builds; it never invents a score.
+A framework-agnostic loop for any browser-served frontend stack (React.js, Next.js, Vue, Svelte, Astro, Angular, HTML/CSS/JS):
+
+1. You capture the page (plus any configured Modals, Dialogs, Drawers, Dropdowns, or Tabs) across fixed viewports and themes using Playwright Chromium.
+2. A **separate chat session** — the user's other model window — sees only the images plus a brief: it scores the page once at the baseline (`round 0`) and, in each later round, makes one blind before/after comparison.
+3. The local script `scripts/hillclimb.py` runs 0-token design lint, blocks phantom rounds, tallies the reply, gates on named regressions (with a skeptic pass on contested rounds), and prints keep or revert.
+4. You keep the change or revert the commits. Never patch a losing change forward.
+
+You do the building. You never produce a score.
 
 ## Setup (ask once, then work)
 
 Before changing files, establish together:
-- The URL/route, page and state to review, exclusions, user complaint, expected content, languages/locales, and whether authentication is needed.
-- Target browsers/viewports. Defaults are Chromium desktop (1440×900) and mobile (390×844); tablet is available. Keep these fixed through the climb.
-- Theme behavior: CSS `prefers-color-scheme` or an in-app toggle. Screenshots emulate light/dark media preference; custom toggles may require a stable URL/storage state.
+- The URL/route, page and states to review (empty, loading, error, RTL if supported, plus any Modals, Drawers, Dropdowns, or Tabs inside the page), exclusions, and the user's complaint.
+- Target viewports: defaults are Chromium `desktop` (1440×900) and `mobile` (390×844); `tablet` (768×1024) is available. Keep these fixed through the climb.
+- Theme behavior: CSS `prefers-color-scheme` (`light,dark`). Custom in-app toggles may need a deterministic route/storage state.
 - Reviewer identity/window, 3–5 criteria with concrete success definitions, and a budget (4 rounds by default).
 
-The review chat must be fresh for every pass, receive images and prompt only, and not receive source, diff, round number, or hints. Confirm the capture contains no private or production data.
+The review chat must be fresh for every pass, receive images and prompt only, and never receive source code, diffs, round numbers, or hints. Confirm captures contain no private or production data.
 
 ## Requirements
 
-Run the site's existing dev server yourself. In the web project install Playwright and Chromium once:
+Run the site's existing dev server yourself (`npm run dev`, `next dev`, `vite`, etc.). In the web project install Playwright and Chromium once:
 
 ```sh
 npm install -D playwright
 npx playwright install chromium
 ```
 
-The capture tool resolves `playwright` from the current project directory. Python 3.9+ and Node.js 18+ are required. Pillow is optional.
+Python 3.9+ and Node.js 18+ are required. Pillow is optional (recommended for downscaling, 2-color diff heatmaps, and percent-changed calculation). Add `.web-hillclimb/` to `.gitignore`.
 
-## First run
+## Discovering & registering interactive states (0 tokens)
 
-From the web project root:
-
-```sh
-python3 <skill-dir>/scripts/hillclimb.py start .web-hillclimb/<page> \
-  --url "http://localhost:3000/path" --screen "<page>" \
-  --criteria "visual-hierarchy,responsive-layout,readability" \
-  --viewports desktop,mobile --themes light,dark
-```
-
-`start` captures Playwright screenshots, creates resized upload copies, writes the prompt, and prints one next action. For pages needing an explicit readiness signal, add `--wait-selector "main"`. `--full-page` captures the full document; use viewport captures by default for comparable responsive layouts.
-
-After the first run, the config remembers URL, criteria, theme and viewports:
+If the page contains interactive controls (buttons opening a Modal, Dialog, Drawer, Dropdown, Popover, or Tab), discover and register them at 0 tokens before the baseline capture:
 
 ```sh
-python3 <skill-dir>/scripts/hillclimb.py start .web-hillclimb/<page>
+hc discover --url "http://localhost:3000/dashboard" --viewport desktop
+hc state add "filter-modal" --pick 2 --reset escape
+hc state add "mobile-drawer" --pick 1 --viewports mobile --reset escape
+hc state add "details-panel" --text "Show details" --reset click_again
 ```
 
-Save the reviewer's whole reply and run the printed `finish` command. A valid scoring pass creates the blind comparison prompt; after the comparison reply, `finish ... --compare` prints keep/revert. Use `next`, `status` and `logs` rather than guessing the next step.
+**Interactive state safety:** Before registering a button whose label suggests a mutating or destructive action (e.g. `Delete`, `Logout`, `Submit`), confirm with the user whether it opens a safe confirmation dialog first. If it does, register it with `--reset escape` or `--reset "click:[data-testid='cancel']"` — never automate clicking the destructive confirm action.
+
+## The loop
+
+Preferred: the `hc` wrapper (`hc` on macOS/Linux, `hc.cmd` on Windows):
+
+```sh
+hc lint [--path src] [--strict]                    # 0-token web design lint; writes lint.json
+hc discover [--url URL] [--limit 25]               # 0-token Playwright DOM discovery
+hc state list | add | remove | clear               # manage interactive UI states
+hc start --url "http://localhost:3000" --screen "Home" --criteria "visual-hierarchy,responsive-layout,readability" --viewports desktop,mobile --themes light,dark
+hc start                                           # capture + delta filter + prompt + clipboard
+hc start --strict-delta | --all-states             # override default delta filter (changed states + base viewport context)
+hc start --api openai                              # optional user-chosen vision API (refuses same model family)
+hc start --label final                             # optional final score reusing last kept captures
+hc finish 0 --clip                                 # baseline score (the only per-round score)
+hc finish <round> --compare --clip                 # blind A/B verdict -> keep or revert
+hc finish <round> --skeptic <reply-file>           # contested round: skeptic follow-up -> keep or revert
+hc settle "<decision>"                             # record a settled design decision
+hc next | hc status | hc logs
+hc html [round] [--summary] [--embed] [--open]     # Slider + Hold + 2-Color Diff report (auto-summarizes 0 vs final at end)
+```
 
 ## Decision rule
 
-Keep only if the blind reviewer prefers the candidate and no criterion drops by more than measured baseline noise. `same` and ties revert. Fast mode skips the score guard and should be limited to tiny, low-risk changes. Stop after two consecutive losses; do not patch a losing design forward.
+- **Keep** only if the reviewer picked the new capture in the blind comparison **and** named no regression in it. A named regression in the new capture is a hard block. `same` and ties revert.
+- Blind comparison alternates sides per round (odd rounds: `A=new, B=kept`; even rounds: `A=kept, B=new`). `hc logs` warns on possible position bias after 3 consecutive identical folder picks.
+- A contested round (`same`, or new picked with exactly 1 named regression) gets one **skeptic** pass on the same images (`hc finish <round> --skeptic`).
+- To save vision tokens without losing theme context, `start` / `brief` on rounds `>= 1` automatically stages only changed captures **plus** the base `<theme>/<viewport>.png` for any changed state (use `--strict-delta` or `--all-states` to override).
+- Stop early on `clean same`, pause after **two consecutive losses**, or stop at budget and run optional `--label final`.
 
-Before final reporting, manually test keyboard/focus, zoom, responsive breakpoints, reduced motion, loading/error/empty states, navigation and any changed interactions. Screenshots cannot prove behavior or accessibility.
+Optional automation: `--api gemini|openai|openrouter` dispatches the brief to a vision API (`GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`). Set `HILLCLIMB_ORCHESTRATOR` (e.g. `gemini`, `codex`, `claude-code`) and the script refuses a judge from the same model family.
 
-## Capture invariants
-
-Same URL, route, content, browser, viewport sizes, fonts, locale, theme and application state on every round. Wait for animations/data to settle. Avoid clocks, random content, banners, toasts and private data. Inspect screenshots before sending them. Playwright's `prefers-color-scheme` does not force an application's custom theme toggle.
+Before final reporting, manually test keyboard/focus, 200% zoom, responsive breakpoints, `prefers-reduced-motion`, loading/error/empty states, and changed interactions ([references/behavior-pass.md](references/behavior-pass.md)).
 
 ## Files
 
-- `scripts/hillclimb.py`: Playwright capture, prompt generation, validation, noise, blind compare, logs and HTML report.
-- `assets/score.md`, `assets/compare.md`: reviewer prompts.
-- `references/capture.md`: setup and reliable capture guidance.
-- `references/behavior-pass.md`: checks screenshots cannot establish.
-- `references/reporting.md`: report format.
-- `references/troubleshooting.md`: setup and capture issues.
-- `references/unscored.md`: manual checklist if no image-capable reviewer is available.
+| File | Holds |
+| --- | --- |
+| `scripts/hillclimb.py` | plan, discover, state, Playwright capture, lint, prompt, tally, blind compare, skeptic, diff, HTML comparator. |
+| `assets/score.md` | Baseline & optional final scoring prompt. |
+| `assets/compare.md` | Evidence-first blind A/B prompt (`regressions` before `better`). |
+| `assets/skeptic.md` | Skeptic follow-up prompt for contested rounds. |
+| `references/capture.md` | Playwright setup, viewports, themes, and interactive states. |
+| `references/behavior-pass.md` | Checks screenshots cannot prove. |
+| `references/reporting.md` | Report shapes. |
+| `references/troubleshooting.md` | Setup, capture, and PENDING reply fixes. |
+| `references/unscored.md` | Manual checklist if no image-capable reviewer is available. |

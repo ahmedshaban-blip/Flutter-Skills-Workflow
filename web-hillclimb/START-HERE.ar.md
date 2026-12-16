@@ -1,64 +1,41 @@
 # ابدأ من هنا
 
-## 1) ثبّت أداة التصوير داخل مشروعك
-
-من جذر مشروع الويب، شغّل:
+## 1) ثبّت Playwright داخل مشروع الويب (مرة واحدة)
 
 ```bash
 npm install -D playwright
 npx playwright install chromium
 ```
 
-شغّل تطبيقك في نافذة terminal أخرى، مثلًا:
+شغّل سيرفر التطوير بتاع مشروعك في تيرمينال تاني (مثلًا `npm run dev`) وتأكد إن الـ URL شغال.
+
+## 2) أول جولة (البيزلاين)
 
 ```bash
-npm run dev
-```
-
-خلي السيرفر شغال. الأداة لا تشغّل build/dev server بدلًا منك؛ هي تفتح URL تزوّدها به.
-
-## 2) أول جولة
-
-من جذر المشروع:
-
-```bash
-python3 /path/to/web-hillclimb/scripts/hillclimb.py start .web-hillclimb/home \
-  --url "http://localhost:3000" \
+hc start --url "http://localhost:3000" \
   --screen "Home page" \
   --criteria "visual-hierarchy,responsive-layout,readability" \
   --viewports desktop,mobile --themes light,dark
 ```
 
-عدّل URL حسب framework والمنفذ والمسار، مثل `http://localhost:5173/products` أو `http://localhost:3000/dashboard`. لو الصفحة لا تصبح جاهزة تلقائيًا، أضف `--wait-selector "main"`.
+*(لو الصفحة فيها Modal أو Drawer أو Dropdown أو Tab عاوز تحسنه معاها، شغّل `hc discover` الأول وبعدين `hc state add "modal-name" --pick 1 --reset escape`.)*
 
 ## 3) كل تعديل بعد ذلك
 
 ```bash
-python3 /path/to/web-hillclimb/scripts/hillclimb.py start .web-hillclimb/home
+hc start
 ```
 
-هتتلقط نفس الصفحة على نفس viewports والثيمات المسجلة في الإعدادات. لو عايز لقطة للصفحة كاملة بدل إطار العرض، استخدم `--full-page`.
+- البيزلاين (`round 0`) بياخد **سكور كامل** مرة واحدة.
+- كل دور بعده (`1, 2, ...`) بياخد **مقارنة أعمى A/B** واحدة بس، والسكربت بيرفع الصور المتغيرة + الصفحة الأساسية فقط لتوفير التوكنز.
+- بعد ما تحفظ رد المُحكِّم: `hc finish 1 --compare --clip` → يطبع **PASS (keep)** أو **FAIL (revert)**.
+- في الآخر (اختياري): `hc start --label final` ثم `hc finish final --clip`.
 
-## اللي هيحصل
-
-1. Playwright يفتح URL في Chromium headless ويلتقط الصور.
-2. الأداة تجهز برومبت التقييم؛ انسخه في شات منفصل وأرفق الصور.
-3. احفظ رد المُحكِّم كاملًا في ملف وشغّل أمر `finish` الذي يطبعه `start`.
-4. بعد التقييم، ستظهر خطوة المقارنة العمياء. نفّذ `finish` مرة أخرى بعد حفظ رد المقارنة.
-
-## قواعد أساسية
-
-- نفس URL والبيانات والخطوط والثيمات وأحجام العرض في كل دور.
-- لا تخبر المُحكِّم ما الذي تغيّر، ولا ترسل له الكود أو diff.
-- لا تخمّن أو تعدّل درجات التقييم بنفسك؛ الرد غير الصالح يظل `PENDING`.
-- `same` أو التعادل يعني `revert`، والتوقف بعد خسارتين متتاليتين.
-- اخفِ أي معلومات خاصة من screenshots قبل مشاركتها.
-
-## أوامر متابعة
+## أوامر متابعة والتقرير النهائي
 
 ```bash
-python3 /path/to/web-hillclimb/scripts/hillclimb.py next .web-hillclimb/home
-python3 /path/to/web-hillclimb/scripts/hillclimb.py status .web-hillclimb/home
-python3 /path/to/web-hillclimb/scripts/hillclimb.py logs .web-hillclimb/home
-python3 /path/to/web-hillclimb/scripts/hillclimb.py compare-html .web-hillclimb/home 1 --open
+hc next            # الأمر الواحد الجاي
+hc status          # حالة الجولات
+hc logs            # جدول كل الجولات والملاحظات المفتوحة
+hc html --open     # تقرير تفاعلي (Slider + Hold + 2-Color Diff) يقارن البداية بالنهاية
 ```

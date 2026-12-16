@@ -1,53 +1,90 @@
 #!/usr/bin/env bash
-# hc - short wrapper for web-hillclimb.py; remembers one run directory.
+# hc - short wrapper for web-hillclimb/scripts/hillclimb.py; remembers one run directory.
 set -euo pipefail
+
 self="${BASH_SOURCE[0]}"
 if [ -L "$self" ]; then self="$(readlink -f "$self" 2>/dev/null || echo "$self")"; fi
 here="$(cd "$(dirname "$self")" && pwd)"
 script="$here/scripts/hillclimb.py"
+
 [ -f "$script" ] || { echo "hc: cannot find scripts/hillclimb.py next to $here" >&2; exit 2; }
+
 if command -v python3 >/dev/null 2>&1; then PY=python3
 elif command -v python >/dev/null 2>&1; then PY=python
 else echo "hc: Python 3 is not on PATH" >&2; exit 2; fi
-export HILLCLIMB_BIN=hc
+
+export HILLCLIMB_BIN="hc"
 state=".web-hillclimb/.current"
 RUN=".web-hillclimb/ui"
 [ -f "$state" ] && RUN="$(cat "$state")"
+
 usage() {
   cat <<'USAGE'
-hc - Web UI hillclimb
+hc - Web UI hillclimb (framework-agnostic: React, Next.js, Vue, Svelte, vanilla)
+
+  hc discover [--url URL] [--viewport desktop] [--limit 25]  discover interactive DOM controls (0 tokens)
+  hc state list | add | remove | clear                       manage Modal / Drawer / Dropdown / Tab states
+  hc lint [--path src] [--strict]                            free web design lint (0 tokens), writes lint.json
+  hc preflight <web-path> [--strict]                         0-token static web UI check
   hc start --url http://localhost:3000 --screen "Home" --criteria "hierarchy,responsive,readability"
-  hc start                         capture, prepare prompt, show next action
-  hc start --label 0b              second baseline review (noise)
-  hc finish <round> <reply-file>   save score and advance
-  hc finish <round> --compare <reply-file>   blind A/B decision
-  hc next | hc status | hc logs
-  hc use <run-dir>                 remember a run directory
-  hc raw <subcommand> ...          pass directly to hillclimb.py
+  hc start                                                   capture viewports + states, write prompt, copy to clipboard
+  hc start --label final                                     final score, reusing the last kept captures
+  hc start --strict-delta | --all-states                     control delta token filter on multi-state rounds
+  hc finish 0 <reply>                                        the baseline score
+  hc finish <round> --compare --clip                         blind A/B verdict -> keep or revert
+  hc finish <round> --skeptic <reply>                        contested round: skeptic follow-up -> keep or revert
+  hc settle "<decision>" | --list | --clear                  manage settled design decisions
+  hc next | hc status | hc logs                              track progress & open findings
+  hc html [round] [--summary] [--embed] [--open]             Slider + Hold + 2-Color Diff report (auto-summarizes at end)
+  hc use <run-dir>                                           remember a run directory
+  hc raw <subcommand> ...                                    pass directly to hillclimb.py
+
+Run dir: .web-hillclimb/<page>  (currently remembered as above)
 USAGE
 }
+
 verb="${1:-}"
 [ $# -gt 0 ] && shift || true
+
 case "$verb" in
-  ""|-h|--help|help) usage; echo "run dir: $RUN" ;;
+  ""|-h|--help|help)
+    usage
+    echo
+    echo "current run dir: $RUN"
+    if [ -f "$RUN/config.json" ]; then
+      echo "next: $( "$PY" "$script" next "$RUN" 2>/dev/null || true )"
+    fi
+    ;;
   use)
     [ $# -ge 1 ] || { echo "hc use <run-dir>" >&2; exit 2; }
-    mkdir -p .web-hillclimb; printf '%s\n' "$1" > "$state"; echo "run dir: $1" ;;
-  start|finish|next|status|logs|settle)
-    exec "$PY" "$script" "$verb" "$RUN" "$@" ;;
+    mkdir -p .web-hillclimb
+    printf '%s\n' "$1" > "$state"
+    echo "run dir: $1"
+    ;;
+  start|finish|next|status|logs|settle|lint|discover|state)
+    exec "$PY" "$script" "$verb" "$RUN" "$@"
+    ;;
+  preflight)
+    exec "$PY" "$script" preflight "$@"
+    ;;
   html)
-    round="${1:-}"
-    if [ -n "$round" ] && [[ "$round" != --* ]]; then shift; else round=""; fi
-    [ -n "$round" ] || round="$("$PY" - "$RUN" <<'PYX'
-import os,sys
-base=os.path.join(sys.argv[1],"rounds")
-labels=[d for d in (os.listdir(base) if os.path.isdir(base) else []) if d[:1].isdigit() and os.path.exists(os.path.join(base,d,"verdict.json"))]
-labels.sort(key=lambda s:(int(''.join(c for c in s if c.isdigit()) or 0),s))
-print(labels[-1] if labels else "")
-PYX
-)"
-    [ -n "$round" ] || { echo "hc html <round> (no rounds yet)" >&2; exit 2; }
-    exec "$PY" "$script" compare-html "$RUN" "$round" "$@" ;;
-  raw) exec "$PY" "$script" "$@" ;;
-  *) exec "$PY" "$script" "$verb" "$@" ;;
+    round=""
+    case "${1:-}" in
+      ""|--*) ;;
+      *) round="$1"; shift ;;
+    esac
+    if [ -n "$round" ]; then
+      echo "building the review page for round $round"
+      exec "$PY" "$script" compare-html "$RUN" "$round" "$@"
+    else
+      echo "building the review page"
+      exec "$PY" "$script" compare-html "$RUN" "$@"
+    fi
+    ;;
+  raw)
+    exec "$PY" "$script" "$@"
+    ;;
+  *)
+    exec "$PY" "$script" "$verb" "$@"
+    ;;
 esac
