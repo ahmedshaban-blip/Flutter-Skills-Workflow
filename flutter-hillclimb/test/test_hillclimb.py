@@ -565,6 +565,15 @@ SAMPLE_FLUTTER_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 </hierarchy>
 """
 
+SCROLLABLE_FLUTTER_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" bounds="[0,0][1080,2400]" clickable="false" scrollable="false">
+    <node index="1" bounds="[0,240][1080,440]" scrollable="true" />
+    <node index="2" bounds="[0,240][1080,2100]" scrollable="true" />
+  </node>
+</hierarchy>
+"""
+
 
 class M8DiscoverAndStates(Fixture):
     def test_discover_parses_flutter_semantics_and_filters_chrome(self):
@@ -712,10 +721,8 @@ class M10SummaryHtmlReport(Fixture):
         self.assertIn("Progression Timeline", html_text)
         self.assertIn("State: dialog", html_text)
         self.assertIn("+4", html_text)
-        # Interactive 3-mode comparator (Slider + Hold + Diff)
         self.assertIn("cmp-range", html_text)
         self.assertIn("cmp-hold-wrap", html_text)
-        # Verify HTML tags in reviewer output were escaped
         self.assertIn("&lt;BottomSheet&gt;", html_text)
         self.assertNotIn("Needs <BottomSheet>", html_text)
 
@@ -728,7 +735,6 @@ class M10SummaryHtmlReport(Fixture):
         out_path = os.path.join(self.tmp, "diff.png")
         im_a = Image.new("RGB", (100, 200), (240, 240, 240))
         im_b = Image.new("RGB", (100, 200), (240, 240, 240))
-        # Modify only top status bar (y=0..6, < 4% of 200=8)
         for x in range(100):
             for y in range(6):
                 im_b.putpixel((x, y), (20, 20, 20))
@@ -759,7 +765,6 @@ class M11InteractiveCaptureMock(Fixture):
             adb_calls.append(args_list)
             return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
-        # Screencap sequence: state1 capture, state1 base verify, state2 capture, state2 base verify
         caps = iter([sheet_img, base_img, sheet_img, base_img])
         taken = []
 
@@ -773,13 +778,56 @@ class M11InteractiveCaptureMock(Fixture):
         self.assertTrue(os.path.exists(os.path.join(theme_dir, "state-filter-sheet.png")))
         self.assertTrue(os.path.exists(os.path.join(theme_dir, "state-details-card.png")))
 
-        # State 1: tap center of [860,120][1040,216] = (950, 168), then keyevent 4 (BACK)
         self.assertIn(["shell", "input", "tap", "950", "168"], adb_calls)
         self.assertIn(["shell", "input", "keyevent", "4"], adb_calls)
-        # State 2: swipe down before tap, tap (270, 460) twice (open + tap_again), then unwind swipe up
         self.assertEqual(adb_calls.count(["shell", "input", "tap", "270", "460"]), 2)
         swipe_calls = [c for c in adb_calls if len(c) >= 3 and c[2] == "swipe"]
         self.assertEqual(len(swipe_calls), 2)
+
+
+# ---------- M12: auto-scroll detection, Semantics bounds locking & exact shift matching ----------
+
+class M12ExactScroll(Fixture):
+    def test_parse_scroll_arg(self):
+        self.assertEqual(hc._parse_scroll_arg("auto"), ("auto", hc.AUTO_SCROLL_MAX_PAGES))
+        self.assertEqual(hc._parse_scroll_arg("0"), ("fixed", 0))
+        self.assertEqual(hc._parse_scroll_arg("off"), ("fixed", 0))
+        self.assertEqual(hc._parse_scroll_arg("3"), ("fixed", 3))
+
+    def test_detect_scrollable_bounds_picks_vertical_list_and_ignores_carousel(self):
+        bounds = hc._detect_scrollable_bounds(SCROLLABLE_FLUTTER_XML, 1080, 2400)
+        self.assertEqual(bounds, (240, 2100))
+        self.assertIsNone(hc._detect_scrollable_bounds(SAMPLE_FLUTTER_XML, 1080, 2400))
+
+    def test_find_scroll_shift_exact_with_scrollbar_and_repeating_cards(self):
+        if not hc._has_pillow():
+            self.skipTest("Pillow not installed")
+        from PIL import Image, ImageDraw
+        w, h = 200, 400
+        header_h, footer_y = 40, 360
+        vp_h = footer_y - header_h  # 320px
+        # Build a tall virtual list (700px) with distinct colored cards so repeating geometry still aligns uniquely
+        tall = Image.new("RGB", (w, 700), (245, 245, 245))
+        draw = ImageDraw.Draw(tall)
+        for idx in range(7):
+            y0 = idx * 95 + 10
+            tone = (40 + idx * 28, 80 + (idx * 19) % 140, 200 - idx * 20)
+            draw.rectangle([20, y0, w - 20, y0 + 75], fill=tone)
+            draw.rectangle([30 + idx * 14, y0 + 20, 60 + idx * 14, y0 + 55], fill=(255, 255, 255))
+
+        def render_frame(offset_y, sb_y):
+            frame = Image.new("RGB", (w, h), (30, 30, 30))
+            frame.paste(tall.crop((0, offset_y, w, offset_y + vp_h)), (0, header_h))
+            # Draw a moving scrollbar inside the right 4% edge (must be ignored by margin crop)
+            d = ImageDraw.Draw(frame)
+            d.rectangle([w - 6, sb_y, w - 1, sb_y + 60], fill=(120, 120, 120))
+            return frame
+
+        im1 = render_frame(0, 60)
+        im2 = render_frame(137, 190)
+        shift, mae = hc._find_scroll_shift(im1, im2, header_h, footer_y)
+        self.assertEqual(shift, 137)
+        self.assertLess(mae, 2.0)
 
 
 # ---------- entry point ----------
