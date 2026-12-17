@@ -316,6 +316,8 @@ def cmd_plan(args):
             cfg["url"] = args.url
         if getattr(args, "wait_selector", None):
             cfg["wait_selector"] = args.wait_selector
+        if getattr(args, "locale", None):
+            cfg["locale"] = args.locale
         dump(cfg_path, cfg)
         print(f"run already planned: {root}")
     else:
@@ -328,6 +330,7 @@ def cmd_plan(args):
             "viewports": viewports,
             "url": getattr(args, "url", None),
             "wait_selector": getattr(args, "wait_selector", None),
+            "locale": getattr(args, "locale", None),
             "full_page": bool(getattr(args, "full_page", False)),
             "states": [],
             "settled": [],
@@ -696,6 +699,7 @@ try {
         deviceScaleFactor: 1,
         colorScheme: theme,
         reducedMotion: 'reduce',
+        locale: cfg.locale || undefined,
       });
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
@@ -776,6 +780,7 @@ def cmd_shots(args):
         "url": url, "outDir": out_dir, "themes": themes, "viewports": viewports,
         "states": states, "waitSelector": wait_selector,
         "fullPage": bool(getattr(args, "full_page", False) or cfg.get("full_page", False)),
+        "locale": getattr(args, "locale", None) or cfg.get("locale"),
         "settleMs": 900,
     }
     try:
@@ -808,7 +813,8 @@ def cmd_shots(args):
     manifest = {
         "label": label, "when": now(), "url": url, "themes": themes,
         "viewports": viewports, "states": [s.get("name") for s in states],
-        "capture": "Playwright Chromium", "full_page": options["fullPage"],
+        "language": options["locale"], "capture": "Playwright Chromium",
+        "full_page": options["fullPage"],
         "images": captured_images,
     }
     dump(os.path.join(out_dir, "manifest.json"), manifest)
@@ -1416,13 +1422,14 @@ def cmd_start(args):
             run_dir=root, screen=args.screen, criteria=args.criteria,
             rounds=args.rounds, themes=args.themes, url=args.url,
             viewports=args.viewports, wait_selector=args.wait_selector,
-            full_page=args.full_page,
+            full_page=args.full_page, locale=getattr(args, "locale", None),
         ))
         print()
     else:
         cfg = load(cfg_path)
         changed = False
-        for key, value in (("url", args.url), ("wait_selector", args.wait_selector)):
+        for key, value in (("url", args.url), ("wait_selector", args.wait_selector),
+                           ("locale", getattr(args, "locale", None))):
             if value is not None and cfg.get(key) != value:
                 cfg[key] = value
                 changed = True
@@ -1455,7 +1462,7 @@ def cmd_start(args):
         cmd_shots(argparse.Namespace(
             run_dir=root, label=label, url=args.url, themes=args.themes,
             viewports=args.viewports, wait_selector=args.wait_selector,
-            full_page=args.full_page,
+            full_page=args.full_page, locale=getattr(args, "locale", None),
         ))
     print()
 
@@ -2191,6 +2198,7 @@ def main():
     s = sub.add_parser("plan"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
     s.add_argument("--url"); s.add_argument("--wait-selector"); s.add_argument("--viewports")
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes"); s.add_argument("--full-page", action="store_true")
+    s.add_argument("--locale", help="browser locale, e.g. en-US or ar-EG; recorded in manifest.json")
     s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("discover"); s.add_argument("run_dir")
@@ -2216,6 +2224,7 @@ def main():
     s.add_argument("--url"); s.add_argument("--wait-selector"); s.add_argument("--viewports")
     s.add_argument("--full-page", action="store_true")
     s.add_argument("--themes", help="comma-separated: light, dark, or light,dark")
+    s.add_argument("--locale", help="browser locale, e.g. en-US; overrides config")
     s.set_defaults(fn=cmd_shots)
 
     s = sub.add_parser("size"); s.add_argument("image"); s.add_argument("max_side", nargs="?", type=int, default=1100)
@@ -2240,6 +2249,7 @@ def main():
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--label"); s.add_argument("--themes")
     s.add_argument("--full-page", action="store_true", help="capture full document instead of viewport")
     s.add_argument("--manual", action="store_true", help="skip Playwright; use images already in shots/<label>/")
+    s.add_argument("--locale", help="browser locale, e.g. en-US; recorded in manifest.json")
     s.add_argument("--fast", action="store_true", help="blind A/B compare only (rounds >= 1 are compare-only)")
     s.add_argument("--kept", help="kept round to compare against")
     s.add_argument("--strict-delta", action="store_true", help="upload changed captures only without base viewport context")

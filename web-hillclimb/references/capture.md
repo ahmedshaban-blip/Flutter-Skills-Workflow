@@ -51,3 +51,13 @@ By default, screenshots capture the viewport. Use `--full-page` for the full scr
 - Use deterministic fixture data; avoid live production data, rotating banners, clocks, and transient toasts.
 - Never send secrets or private customer data to a reviewer.
 - Original shots stay untouched under `shots/<label>/`; resized copies live under `upload/<label>/`.
+
+## Inspect, manifest, and evidence folders
+
+After every capture, before any image reaches the reviewer:
+
+1. **Inspect every screenshot.** Reject and recapture (same label, same paths) when you find: a blank or half-loaded page, a spinner or skeleton still visible, broken layout, wrong viewport/theme, or an interactive state that did not open (or opened the wrong one).
+2. **Read `shots/<label>/manifest.json`.** It is neutral evidence metadata: label, timestamp, url, themes, viewports, states, language, capture engine, full-page flag, and one entry per image (`file`, `theme`, `viewport`, `state`, `width`, `height`). Confirm it matches what you agreed to capture.
+3. **Keep evidence folders immutable and path-matched.** Every round uses the same `<theme>/<viewport>.png` layout, so rounds compare like-for-like. Never edit or delete a captured original; stage uploads into `upload/<label>/` instead. Strip private data and version clues from the page before capture, not after.
+
+Set the page language once at plan time with `--locale` (e.g. `en-US`, `ar-EG` for RTL); it applies to the browser context, is saved in `config.json`, and is recorded as `language` in every manifest.

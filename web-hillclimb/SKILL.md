@@ -20,6 +20,7 @@ Before changing files, establish together:
 - The URL/route, page and states to review (empty, loading, error, RTL if supported, plus any Modals, Drawers, Dropdowns, or Tabs inside the page), exclusions, and the user's complaint.
 - Target viewports: defaults are Chromium `desktop` (1440×900) and `mobile` (390×844); `tablet` (768×1024) is available. Keep these fixed through the climb.
 - Theme behavior: CSS `prefers-color-scheme` (`light,dark`). Custom in-app toggles may need a deterministic route/storage state.
+- Capture language/locale (`--locale en-US`, `--locale ar-EG`); the browser context and `manifest.json` record it per capture.
 - Reviewer identity/window, 3–5 criteria with concrete success definitions, and a budget (4 rounds by default).
 
 The review chat must be fresh for every pass, receive images and prompt only, and never receive source code, diffs, round numbers, or hints. Confirm captures contain no private or production data.
@@ -69,6 +70,8 @@ hc next | hc status | hc logs
 hc html [round] [--summary] [--embed] [--open]     # Slider + Hold + 2-Color Diff report (auto-summarizes 0 vs final at end)
 ```
 
+**Inspect every capture before it reaches the reviewer.** After `hc start` / `hc shots`, open each PNG and reject blank pages, loading spinners, broken layouts, or the wrong interactive state; recapture failures into the same label so paths stay identical across rounds. Every capture writes a neutral `manifest.json` (state, language, theme, viewport, capture settings) next to the images. Originals are immutable evidence under `shots/<label>/`; only resized staging copies live under `upload/<label>/`. Never send private data or version clues.
+
 ## Decision rule
 
 - **Keep** only if the reviewer picked the new capture in the blind comparison **and** named no regression in it. A named regression in the new capture is a hard block. `same` and ties revert.
@@ -89,7 +92,7 @@ Before final reporting, manually test keyboard/focus, 200% zoom, responsive brea
 | `assets/score.md` | Baseline & optional final scoring prompt. |
 | `assets/compare.md` | Evidence-first blind A/B prompt (`regressions` before `better`). |
 | `assets/skeptic.md` | Skeptic follow-up prompt for contested rounds. |
-| `references/capture.md` | Playwright setup, viewports, themes, and interactive states. |
+| `references/capture.md` | Playwright setup, viewports, themes, interactive states, manifest, and evidence-folder rules. |
 | `references/behavior-pass.md` | Checks screenshots cannot prove. |
 | `references/reporting.md` | Report shapes. |
 | `references/troubleshooting.md` | Setup, capture, and PENDING reply fixes. |
