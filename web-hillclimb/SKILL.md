@@ -70,7 +70,7 @@ hc next | hc status | hc logs
 hc html [round] [--summary] [--embed] [--open]     # Slider + Hold + 2-Color Diff report (auto-summarizes 0 vs final at end)
 ```
 
-**Inspect every capture before it reaches the reviewer.** After `hc start` / `hc shots`, open each PNG and reject blank pages, loading spinners, broken layouts, or the wrong interactive state; recapture failures into the same label so paths stay identical across rounds. Every capture writes a neutral `manifest.json` (state, language, theme, viewport, capture settings) next to the images. Originals are immutable evidence under `shots/<label>/`; only resized staging copies live under `upload/<label>/`. Never send private data or version clues.
+**Inspect every capture before it reaches the reviewer.** After `hc start` / `hc shots`, open each PNG and reject blank pages, loading spinners, broken layouts, or the wrong interactive state; recapture failures into the same label so paths stay identical across rounds. Captures are smart-settled first: pre-scroll to trigger lazy/scroll content, network+fonts idle, and animations fast-forwarded to their end state — but still verify visually. Every capture writes a neutral `manifest.json` (state, language, theme, viewport, capture settings) next to the images. Originals are immutable evidence under `shots/<label>/`; only resized staging copies live under `upload/<label>/`. Never send private data or version clues.
 
 ## Decision rule
 

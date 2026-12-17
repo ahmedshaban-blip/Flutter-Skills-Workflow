@@ -52,6 +52,17 @@ By default, screenshots capture the viewport. Use `--full-page` for the full scr
 - Never send secrets or private customer data to a reviewer.
 - Original shots stay untouched under `shots/<label>/`; resized copies live under `upload/<label>/`.
 
+## Smart settle (animations, lazy content, fonts)
+
+`hc shots` / `hc start` never capture after a fixed sleep alone. For every capture the script:
+
+1. Waits the configured settle time (`settleMs`, default 900ms) for the base page, `wait_ms` (default 500ms) after opening an interactive state.
+2. On base captures only, scrolls down the page in steps and back to the top first, so scroll-triggered animations and lazy-loaded content appear.
+3. Waits for network idle (capped at 4s) and `document.fonts.ready`.
+4. Fast-forwards every animation/transition to its end state (`finish()`), so entrance animations (e.g. `opacity: 0` intros) render their final visible frame; infinite animations (spinners, marquees) cannot finish and are canceled to their initial frame.
+
+Known limit: scroll-linked animations (progress bars tied to scroll position) reset when canceled; if one matters to your review, note it in the brief for the reviewer.
+
 ## Inspect, manifest, and evidence folders
 
 After every capture, before any image reaches the reviewer:

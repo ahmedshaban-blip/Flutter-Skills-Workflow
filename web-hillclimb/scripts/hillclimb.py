@@ -689,6 +689,36 @@ async function locateTrigger(page, st) {
   return null;
 }
 
+// Smart settle: wait for the page to actually stabilize instead of a fixed sleep.
+// withScroll: walk the page to trigger scroll/lazy content, then return to top.
+async function smartSettle(page, ms, withScroll) {
+  await page.waitForTimeout(ms || 0);
+  if (withScroll) {
+    await page.evaluate(async () => {
+      const step = Math.max(300, Math.floor(window.innerHeight * 0.75));
+      const max = Math.max(document.body ? document.body.scrollHeight : 0,
+                           document.documentElement ? document.documentElement.scrollHeight : 0);
+      for (let y = 0; y <= max; y += step) {
+        window.scrollTo({ top: y, behavior: 'instant' });
+        await new Promise(r => setTimeout(r, 100));
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      await new Promise(r => setTimeout(r, 150));
+    }).catch(() => {});
+  }
+  await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+  await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve())).catch(() => {});
+  // Fast-forward entrance animations/transitions to their end state so nothing is
+  // captured mid-flight or stuck at its hidden initial frame (e.g. opacity: 0).
+  // Infinite animations cannot finish; they are canceled to their initial state.
+  await page.evaluate(() => {
+    for (const a of document.getAnimations()) {
+      try { a.finish(); } catch { try { a.cancel(); } catch {} }
+    }
+  }).catch(() => {});
+  await page.waitForTimeout(150);
+}
+
 const browser = await chromium.launch({ headless: true });
 const captured = [];
 try {
@@ -706,7 +736,7 @@ try {
       await page.goto(cfg.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
       if (cfg.waitSelector) await page.locator(cfg.waitSelector).first().waitFor({ state: 'visible', timeout: 30000 });
       await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
-      await page.waitForTimeout(cfg.settleMs || 900);
+      await smartSettle(page, cfg.settleMs || 900, true);
 
       const dir = `${cfg.outDir}/${theme}`;
       await fs.mkdir(dir, { recursive: true });
@@ -727,7 +757,7 @@ try {
           console.error(`WARNING: ${theme}/${vp.name} state '${st.name}': trigger '${st.target}' not found, skipping`);
           continue;
         }
-        await page.waitForTimeout(st.wait_ms || 500);
+        await smartSettle(page, st.wait_ms || 500, false);
         const stPath = `${dir}/${vp.name}-state-${st.name}.png`;
         await page.screenshot({ path: stPath, fullPage: false, animations: 'disabled' });
         captured.push({ file: `${theme}/${vp.name}-state-${st.name}.png`, theme, viewport: vp.name, state: `state-${st.name}`, width: vp.width, height: vp.height });
