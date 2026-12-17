@@ -1058,6 +1058,16 @@ def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, 
                       file=sys.stderr)
 
 
+def _warn_scroll_cap(root, state_key, effective_steps, last_step):
+    """Print an agent-visible notice when scroll stops at the page cap before reaching the end."""
+    print(
+        f"SCROLL_CAP_REACHED: {state_key} stopped at cap ({effective_steps} extra page(s); "
+        f"last_step={last_step}) while more content may remain below. "
+        f"Ask the user whether to continue capturing with: "
+        f"{nxt('start', root, '--resume --scroll 3')} (or re-run with a higher --scroll N)."
+    )
+
+
 def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
                         use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None):
     states = list(states or [])
@@ -1160,6 +1170,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
                 last_image = os.path.relpath(spath, out_dir)
                 print(f"captured {spath}")
                 prev_fp = cur_fp
+
+            if not reached_end and effective_steps > 0 and (last_step - start_step) >= effective_steps:
+                _warn_scroll_cap(root, state_key, effective_steps, last_step)
 
             scroll_state[state_key] = {
                 "mode": "approximate", "device": target, "screen_size": [w, h],
@@ -1324,6 +1337,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
             last_image = os.path.relpath(spath, out_dir)
             print(f"captured {spath} (exact final tail, {new_body_buffer.size[1]}px new content)")
             new_body_buffer = None
+
+        if not reached_end and effective_steps > 0 and (pages_emitted >= effective_steps or raw_swipes >= max_raw_swipes):
+            _warn_scroll_cap(root, state_key, effective_steps, last_step)
 
         if new_body_buffer is not None and not reached_end:
             new_body_buffer.save(tail_cache)

@@ -829,6 +829,27 @@ class M12ExactScroll(Fixture):
         self.assertEqual(shift, 137)
         self.assertLess(mae, 2.0)
 
+    def test_scroll_cap_emits_resume_warning_when_not_at_end(self):
+        out_dir = os.path.join(self.run, "shots", "0")
+        os.makedirs(out_dir, exist_ok=True)
+        state_path = os.path.join(out_dir, "scroll_state.json")
+        caps = iter([png_bytes((10, 10, 10)), png_bytes((90, 90, 90)), png_bytes((180, 180, 180))])
+        buf = io.StringIO()
+        taken = []
+        with redirect_stdout(buf), \
+             mock.patch.object(hc, "adb", return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")), \
+             mock.patch.object(hc, "_adb_size", return_value=(1080, 2400)), \
+             mock.patch.object(hc, "_try_adb_dump_ui_xml", return_value=(SCROLLABLE_FLUTTER_XML, None)), \
+             mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(caps)), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc._capture_for_device(
+                self.run, "0", "emulator-5554", "", ["light"], "fixed", 2, False, False,
+                False, out_dir, {}, state_path, taken, [], states=[],
+            )
+        out = buf.getvalue()
+        self.assertIn("SCROLL_CAP_REACHED", out)
+        self.assertIn("--resume --scroll 3", out)
+
 
 # ---------- entry point ----------
 
