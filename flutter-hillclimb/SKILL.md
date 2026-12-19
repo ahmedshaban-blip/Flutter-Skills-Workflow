@@ -7,7 +7,7 @@ description: Improve one Flutter screen in reversible rounds, using screenshots 
 
 A small loop, no council, no delegation, no extra model accounts:
 
-1. You capture the screen (plus any configured BottomSheets, Dialogs, or inline interactive states) from the emulator or a real phone.
+1. You capture the screen (automatically scrolling full scrollable pages with exact 0px overlap, plus any configured BottomSheets, Dialogs, or inline interactive states) from the emulator or a real phone.
 2. A **separate chat session** — the user's other model window — sees only the images plus a brief: it scores the screen once at the baseline and, in each later round, makes one blind before/after comparison.
 3. The local script `scripts/hillclimb.py` tallies the reply, compares before/after blindly, gates on named regressions, and prints keep or revert.
 4. You keep the change or revert the commits. Never patch a losing change forward.
@@ -30,14 +30,23 @@ run=".hillclimb/<screen>"
 python3 <skill-dir>/scripts/hillclimb.py plan "$run" --screen "<screen>" --criteria "clarity,layout,spacing" --rounds 4
 ```
 
-If the screen contains interactive elements (a button opening a `BottomSheet`, `Dialog`, `Dropdown`, `Tab`, or inline card), discover and register them at 0 tokens before the baseline capture:
+If the screen contains interactive elements (a button opening a `BottomSheet`, `Dialog`, `Dropdown`, `Tab`, or inline card) or a **multi-step form** (inputs + `Continue`/`Next`), discover and register them at 0 tokens before the baseline capture:
 
 ```sh
-hc discover                                        # lists clickable Flutter Semantics nodes + relative bounds
+hc discover                                        # lists clickable Flutter Semantics nodes, [input] fields + scrollable bounds
 hc state add "filter-sheet" --pick 2 --reset back  # registers state #2; captures light/dark and presses BACK
 hc state add "details-card" --tap "Details" --reset tap_again
 hc state add "footer-sheet" --tap "Terms" --scroll-before 1 --reset back   # for triggers below the fold
+hc state add "step-2" --pick 4 --fill "#2=Ahmed Test" --fill "#3=a@b.com" --hide-keyboard --reset back  # multi-step form
 ```
+
+**Transient / auto-navigating screens (e.g. `SplashScreen`):** `hc preflight` flags timed navigation with `[transient-screen]`. Guard the navigation with a compile-time define that compiles out in release builds:
+```dart
+if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;
+```
+Then run with `flutter run --dart-define=HILLCLIMB_HOLD=true` during the climb so the screen stays frozen for clean capture with zero manual code edits or reverts.
+
+**Duplicate dark-mode guard (0 tokens):** After capturing `light` and `dark`, `hc start` compares the app interior (ignoring status/nav bars and edge handles). If the app ignores Android's system `uimode` and both captures are >98.5% identical, the duplicate `dark` capture is dropped automatically so reviewer vision tokens are not wasted (pass `--keep-duplicate-dark` to retain).
 
 **Interactive state safety:** Before registering a button whose label suggests a mutating or destructive action (e.g. `Delete`, `Logout`, `Submit`), confirm with the user whether it opens a safe confirmation dialog first. If it does, register it with `--reset back` or `--reset "tap:Cancel"` — never automate tapping the destructive confirm action.
 
@@ -47,8 +56,10 @@ Before the first capture, send the reviewer **one** image and ask what it shows.
 
 ## The loop is three commands, and only one of them needs the user
 
-Run the script; do not hand-build folders or copy files around. `start` plans (first time only), captures,
-writes the prompt, and prints the single command that comes next.
+Run the script; do not hand-build folders or copy files around. `start` plans (first time only), captures
+(with `--scroll auto` by default: automatically detects vertical `scrollable="true"` Flutter containers, locks
+their exact `bounds`, and slices seamless 0px-overlap pages up to 5 extra viewports), writes the prompt, and
+prints the single command that comes next.
 
 Preferred: the `hc` wrapper in the skill folder, which knows the python path and the run dir (`hc` on macOS/Linux, `hc.cmd` on Windows).
 
@@ -57,8 +68,9 @@ hc preflight lib/features/<screen>/        # 0-token static Flutter UI check bef
 hc lint [--path lib] [--strict]            # 0-token design lint; reports before the judge sees anything
 hc discover [--emu|--device] [--limit 25]  # 0-token Accessibility XML discovery of interactive widgets
 hc state list | add | remove | clear       # register BottomSheet / Dialog / inline UI states
-hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only
-hc start --scroll [N] [--stitch]           # exact 0px-overlap scroll + resized upload/ + auto-copy prompt
+hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only (auto-scrolls long screens)
+hc start --scroll 0                        # disable auto-scroll (capture top viewport only)
+hc start --scroll N [--stitch]             # force up to N exact 0px-overlap pages (+ optional stitched preview)
 hc start --resume --scroll [N]             # continue scrolling from last saved position
 hc start --strict-delta | --all-states     # override default delta filter (changed states + base screen context)
 hc start --api gemini                      # optional automated vision API (user-chosen; uses GEMINI_API_KEY)
@@ -68,7 +80,7 @@ hc finish <round> --compare <reply-file>   # the blind A/B verdict -> keep or re
 hc finish <round> --skeptic <reply-file>   # contested round: one skeptic follow-up, then keep or revert
 hc settle "<decision>"                     # record a settled design decision so reviewer stops flagging it
 hc next | hc status | hc logs
-hc html [round] [--summary] [--embed] [--open]  # before / after / diff heatmap (auto-summarizes 0 vs final at end)
+hc html [round] [--summary] [--embed] [--open]  # Slider + Hold + 2-Color Diff report (auto-summarizes 0 vs final at end)
 ```
 
 Use `hc logs` before reporting a round: it lists each round's state, the blind pick, the named regressions, and
@@ -159,7 +171,7 @@ Report in [references/reporting.md](references/reporting.md) format: the reviewe
 
 | File | Holds |
 | --- | --- |
-| `scripts/hillclimb.py` | plan, discover, state, capture, prompt, tally, blind compare, lint, diff. Standard library only. |
+| `scripts/hillclimb.py` | plan, discover, state, capture (auto-scroll + exact 0px overlap), prompt, tally, blind compare, lint, diff. Standard library only (+ optional Pillow). |
 | `assets/score.md` | The scoring prompt, used only for the baseline and the optional final. |
 | `assets/compare.md` | The blind A/B prompt. |
 | `assets/skeptic.md` | The skeptical follow-up prompt for a contested round. |

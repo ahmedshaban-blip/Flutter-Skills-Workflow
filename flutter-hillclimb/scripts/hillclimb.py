@@ -5,7 +5,7 @@ Subcommands
   plan         <run-dir> [--screen NAME] [--criteria a,b,c] [--rounds 4] [--themes light,dark]
   discover     <run-dir> [--emu|--device] [--limit N] [--all] [--xml-file PATH]
   state        <run-dir> <list|add|remove|clear> [...]
-  shots        <run-dir> <label> [--both|--emu|--device] [--scroll [N]] [--resume] [--stitch] [--themes ...]
+  shots        <run-dir> <label> [--both|--emu|--device] [--scroll auto|0|N] [--resume] [--stitch] [--themes ...]
   size         <image> [max-side]                     downscale an image for upload
   brief        <run-dir> <label> [--compare OLD] [--no-clip] [--strict-delta|--all-states]
   save         <run-dir> <label> [reply] [--compare OLD] [--clip]
@@ -45,6 +45,7 @@ CLI = os.environ.get("HILLCLIMB_BIN", "hillclimb")
 # One reviewer agrees with itself on the same images, so the score floor is a constant,
 # never a measured second pass.
 NOISE = 1
+AUTO_SCROLL_MAX_PAGES = 5
 
 
 def _use_color():
@@ -123,6 +124,24 @@ def parse_themes(raw, cfg=None):
     if cfg and cfg.get("themes"):
         return list(cfg["themes"])
     return list(DEFAULT_THEMES)
+
+
+def _parse_scroll_arg(raw):
+    """Parse --scroll value into (mode, max_steps): ('auto', 5) or ('fixed', N)."""
+    if raw is None:
+        return "auto", AUTO_SCROLL_MAX_PAGES
+    val = str(raw).strip().lower()
+    if val in ("auto", "all"):
+        return "auto", AUTO_SCROLL_MAX_PAGES
+    if val in ("off", "none", "false", "no", "0"):
+        return "fixed", 0
+    try:
+        n = int(val)
+    except ValueError:
+        die(f"invalid --scroll '{raw}'; use auto, 0/off, or a positive integer (e.g. --scroll 3)")
+    if n < 0:
+        die(f"invalid --scroll '{raw}'; must be >= 0")
+    return "fixed", n
 
 
 def format_settled(cfg):
@@ -363,9 +382,47 @@ def cmd_settle(args):
             print(f"  {idx}. {item}")
 
 
-# ---------- Flutter Accessibility / uiautomator discovery & interactive states ----------
+# ---------- Flutter Accessibility / uiautomator discovery, scrollable bounds & interactive states ----------
 
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def _detect_scrollable_bounds(xml_text, screen_w=1080, screen_h=2400):
+    """Find the primary vertical scrollable container (ListView / SingleChildScrollView) in Flutter's
+    Accessibility XML and return its exact pixel vertical bounds (y1, y2), or None if not scrollable.
+
+    Ignores small horizontal carousels by requiring height >= 35% of screen height and width >= 50%.
+    """
+    if not xml_text:
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    w = max(1, int(screen_w))
+    h = max(1, int(screen_h))
+    best = None
+    best_area = 0
+
+    for node in root.iter("node"):
+        if node.attrib.get("scrollable") != "true":
+            continue
+        m = _BOUNDS_RE.search(node.attrib.get("bounds", ""))
+        if not m:
+            continue
+        x1, y1, x2, y2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        nw, nh = x2 - x1, y2 - y1
+        if nh < int(h * 0.35) or nw < int(w * 0.50):
+            continue
+        area = nw * nh
+        if area > best_area:
+            best_area = area
+            best = (max(0, min(h, y1)), max(0, min(h, y2)))
+
+    if best and (best[1] - best[0]) >= 80:
+        return best
+    return None
 
 
 def _parse_uiautomator_xml(xml_text, screen_w=1080, screen_h=2400, include_chrome=False):
@@ -390,8 +447,14 @@ def _parse_uiautomator_xml(xml_text, screen_w=1080, screen_h=2400, include_chrom
     for node in root.iter("node"):
         clickable = node.attrib.get("clickable") == "true"
         checkable = node.attrib.get("checkable") == "true"
+        cls = (node.attrib.get("class") or "").strip()
+        is_input = (
+            node.attrib.get("editable") == "true"
+            or cls.endswith("EditText")
+            or "edittext" in cls.lower()
+        )
         enabled = node.attrib.get("enabled", "true") == "true"
-        if not enabled or not (clickable or checkable):
+        if not enabled or not (clickable or checkable or is_input):
             continue
 
         m = _BOUNDS_RE.search(node.attrib.get("bounds", ""))
@@ -432,6 +495,7 @@ def _parse_uiautomator_xml(xml_text, screen_w=1080, screen_h=2400, include_chrom
             "index": len(items) + 1,
             "tap_type": tap_type,
             "target": target,
+            "is_input": is_input,
             "resource_id": res_id,
             "content_desc": desc,
             "text": text,
@@ -442,20 +506,16 @@ def _parse_uiautomator_xml(xml_text, screen_w=1080, screen_h=2400, include_chrom
     return items
 
 
-def _adb_dump_ui_xml(target=None):
+def _try_adb_dump_ui_xml(target=None):
+    """Best-effort uiautomator XML dump returning (xml_text, err_msg) without exiting."""
     remote = "/sdcard/hc_ui_dump.xml"
     dump_res = adb(["shell", "uiautomator", "dump", remote], target)
     err = (dump_res.stderr or dump_res.stdout or b"").decode("utf-8", errors="ignore").strip()
     if dump_res.returncode != 0 or "could not get idle state" in err.lower():
-        # Retry once with --compressed (skips non-important layout nodes)
         dump_res = adb(["shell", "uiautomator", "dump", "--compressed", remote], target)
         err = (dump_res.stderr or dump_res.stdout or b"").decode("utf-8", errors="ignore").strip()
     if dump_res.returncode != 0:
-        if "idle" in err.lower():
-            die("uiautomator dump failed (could not get idle state): a continuous animation "
-                "(e.g. CircularProgressIndicator or Shimmer) is blocking UiAutomator. "
-                "Pause the animation / use a static fixture, or register the trigger via --tap-rel X,Y.")
-        die(f"uiautomator dump failed: {err or 'ensure screen is unlocked and active'}")
+        return None, err or "uiautomator dump failed"
     cat_res = adb(["exec-out", "cat", remote], target)
     adb(["shell", "rm", "-f", remote], target)
     xml_text = (cat_res.stdout or b"").decode("utf-8", errors="ignore")
@@ -463,8 +523,19 @@ def _adb_dump_ui_xml(target=None):
     if start < 0:
         start = xml_text.find("<hierarchy")
     if start < 0:
-        die("uiautomator returned empty XML; ensure the Flutter screen is visible on device")
-    return xml_text[start:]
+        return None, "uiautomator returned empty XML"
+    return xml_text[start:], None
+
+
+def _adb_dump_ui_xml(target=None):
+    xml_text, err = _try_adb_dump_ui_xml(target)
+    if xml_text is not None:
+        return xml_text
+    if err and "idle" in err.lower():
+        die("uiautomator dump failed (could not get idle state): a continuous animation "
+            "(e.g. CircularProgressIndicator or Shimmer) is blocking UiAutomator. "
+            "Pause the animation / use a static fixture, or register the trigger via --tap-rel X,Y.")
+    die(f"uiautomator dump failed: {err or 'ensure screen is unlocked and active'}")
 
 
 def _pick_single_device(args):
@@ -503,8 +574,20 @@ def cmd_discover(args):
         xml_text = _adb_dump_ui_xml(target)
 
     items = _parse_uiautomator_xml(xml_text, w, h, include_chrome=bool(getattr(args, "all", False)))
+    scroll_bounds = _detect_scrollable_bounds(xml_text, w, h)
     out_path = os.path.join(root, "discovered.json")
-    dump(out_path, {"screen_size": [w, h], "count": len(items), "elements": items, "saved": now()})
+    dump(out_path, {
+        "screen_size": [w, h],
+        "scrollable_bounds": list(scroll_bounds) if scroll_bounds else None,
+        "count": len(items),
+        "elements": items,
+        "saved": now(),
+    })
+
+    if scroll_bounds:
+        print(f"scrollable region: y=[{scroll_bounds[0]}..{scroll_bounds[1]}] ({scroll_bounds[1] - scroll_bounds[0]}px viewport)")
+    else:
+        print("scrollable region: none detected (static screen)")
 
     if not items:
         print("discover: 0 interactive elements found on screen.")
@@ -520,16 +603,34 @@ def cmd_discover(args):
         ttype = item["tap_type"]
         tgt = item["target"]
         rx, ry = item["rel"]
-        tag = f"[{ttype:<5}]"
+        is_input = bool(item.get("is_input"))
+        tag = "[input]" if is_input else f"[{ttype:<5}]"
         if ttype == "rel":
-            display = f"(unlabeled icon) rel=({rx}, {ry})"
+            kind = "(text input)" if is_input else "(unlabeled icon)"
+            display = f"{kind} rel=({rx}, {ry})"
         else:
             display = f'"{tgt}"  rel=({rx}, {ry})'
         print(f"  #{idx:<2} {tag} {display}")
     if len(shown) < len(items):
         print(f"\n  ... showing first {len(shown)} of {len(items)} elements (full list in {out_path}; pass --limit 0 to print all)")
-    print("\nTo register a state (e.g. a BottomSheet, Dialog, or expandable card):")
-    print(f"  {nxt('state', root, 'add \"<state-name>\" --pick 1 --reset back')}")
+
+    # 0-token multi-step form detection (editable inputs + forward CTA like Continue/Next)
+    input_items = [e for e in items if e.get("is_input")]
+    next_cta = next(
+        (e for e in items if not e.get("is_input") and re.search(
+            r"\b(continue|next|proceed|step\s*2)\b|متابعة|التالي|استمرار",
+            str(e.get("target") or ""), re.I,
+        )),
+        None,
+    )
+    if input_items and next_cta:
+        fills = " ".join(f'--fill "#{e["index"]}=sample{i + 1}"' for i, e in enumerate(input_items[:3]))
+        cta_idx = next_cta["index"]
+        print("\nMulti-step form detected (editable field(s) + forward CTA). To capture the next step automatically:")
+        print(f"  {nxt('state', root, f'add \"step-2\" --pick {cta_idx} {fills} --hide-keyboard --reset back')}")
+    else:
+        print("\nTo register a state (e.g. a BottomSheet, Dialog, or expandable card):")
+        print(f"  {nxt('state', root, 'add \"<state-name>\" --pick 1 --reset back')}")
 
 
 def _parse_rel_pair(raw):
@@ -543,6 +644,45 @@ def _parse_rel_pair(raw):
     if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
         die(f"relative coordinates out of range [0.0..1.0]: {rx},{ry}")
     return [round(rx, 4), round(ry, 4)]
+
+
+def _parse_fill_spec(raw, disc):
+    """Parse --fill '<target>=<text>' where <target> is #N (discovered index), X,Y (relative), or label."""
+    if "=" not in str(raw):
+        die(f"invalid --fill '{raw}'; expected '<target>=<text>' (e.g. '#2=Ahmed Test' or 'Email=a@b.com')")
+    lhs, text = str(raw).split("=", 1)
+    lhs = lhs.strip()
+    if not lhs:
+        die(f"invalid --fill '{raw}': empty target before '='")
+    if lhs.startswith("#") and lhs[1:].isdigit():
+        if not disc or not disc.get("elements"):
+            die("fill with #N requires discovered.json; run `discover` first")
+        idx = int(lhs[1:])
+        match = next((e for e in disc["elements"] if int(e.get("index", 0)) == idx), None)
+        if not match:
+            die(f"fill element #{idx} not found in discovered.json (valid: 1..{len(disc['elements'])})")
+        item = {"tap_type": match["tap_type"], "tap": match["target"], "text": text}
+        if match.get("rel"):
+            item["tap_rel"] = match["rel"]
+        return item
+    if "," in lhs:
+        parts = [p.strip() for p in lhs.split(",")]
+        if len(parts) == 2:
+            try:
+                rx, ry = float(parts[0]), float(parts[1])
+                if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+                    return {"tap_type": "rel", "tap": f"{round(rx, 4)},{round(ry, 4)}", "tap_rel": [round(rx, 4), round(ry, 4)], "text": text}
+            except ValueError:
+                pass
+    return {"tap_type": "label", "tap": lhs, "text": text}
+
+
+def _adb_escape_input_text(text):
+    """Encode text for `adb shell input text`: spaces -> %s and shell metacharacters escaped."""
+    escaped = str(text)
+    for ch in ("\\", '"', "'", "(", ")", "&", "|", ";", "<", ">", "$", "`", "*", "?", "~"):
+        escaped = escaped.replace(ch, f"\\{ch}")
+    return escaped.replace(" ", "%s")
 
 
 def cmd_state(args):
@@ -562,7 +702,9 @@ def cmd_state(args):
         for idx, st in enumerate(states, 1):
             rel_txt = f" rel={st['tap_rel']}" if st.get("tap_rel") else ""
             sc_txt = f" scroll_before={st['scroll_before']}" if st.get("scroll_before") else ""
-            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}{sc_txt}  reset={st.get('reset', 'back')}")
+            fl_txt = f" fill={len(st['fill'])}" if st.get("fill") else ""
+            kb_txt = " hide_kb" if st.get("hide_keyboard") else ""
+            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}{sc_txt}{fl_txt}{kb_txt}  reset={st.get('reset', 'back')}")
         return
 
     if action == "clear":
@@ -631,6 +773,12 @@ def cmd_state(args):
             entry["tap_rel"] = tap_rel
         if scroll_before > 0:
             entry["scroll_before"] = scroll_before
+        raw_fills = list(getattr(args, "fill", None) or [])
+        if raw_fills:
+            disc = load(os.path.join(root, "discovered.json"))
+            entry["fill"] = [_parse_fill_spec(f, disc) for f in raw_fills]
+        if getattr(args, "hide_keyboard", False):
+            entry["hide_keyboard"] = True
 
         replaced = False
         for i, existing in enumerate(states):
@@ -774,19 +922,24 @@ def phantom_guard(root, label, kept):
     return False
 
 
-def _to_gray_strip(im, width=64, scale_y=1):
+def _to_gray_strip(im, width=96, scale_y=1, margin_x_pct=0.06):
+    """Grayscale strip cropping left/right margins (6%) so LTR/RTL scrollbars do not corrupt matching."""
     from PIL import Image
-    h = max(1, im.size[1] // scale_y)
-    return im.convert("L").resize((width, h), Image.BILINEAR)
+    w, h = im.size
+    if margin_x_pct > 0 and w >= 40:
+        mx = int(w * margin_x_pct)
+        im = im.crop((mx, 0, w - mx, h))
+    nh = max(1, h // scale_y)
+    return im.convert("L").resize((width, nh), Image.BILINEAR)
 
 
 def _detect_static_chrome(prev_im, curr_im):
     from PIL import ImageChops
     h = prev_im.size[1]
-    ga = _to_gray_strip(prev_im, width=64, scale_y=1)
-    gb = _to_gray_strip(curr_im, width=64, scale_y=1)
+    stride = 96
+    ga = _to_gray_strip(prev_im, width=stride, scale_y=1)
+    gb = _to_gray_strip(curr_im, width=stride, scale_y=1)
     diff = ImageChops.difference(ga, gb).tobytes()
-    stride = 64
 
     min_top, max_top = int(h * 0.04), int(h * 0.30)
     header_h = min_top
@@ -809,91 +962,70 @@ def _detect_static_chrome(prev_im, curr_im):
     return header_h, footer_y
 
 
-def _pick_textured_band(gray_im, top_y, bot_y, band_h):
-    w, h = gray_im.size
-    data = gray_im.tobytes()
-    max_start = max(top_y, min(bot_y - band_h, top_y + (bot_y - top_y) // 2))
-    best_y, best_score = top_y, -1
-    step = max(2, band_h // 8)
-    for y0 in range(top_y, max_start + 1, step):
-        score = 0
-        for y in range(y0, min(y0 + band_h, h - 1), 2):
-            r0 = data[y * w:(y + 1) * w]
-            r1 = data[(y + 1) * w:(y + 2) * w]
-            score += sum(abs(a - b) for a, b in zip(r0, r1))
-            score += sum(abs(r0[i] - r0[i + 1]) for i in range(0, w - 1, 2))
-        if score > best_score:
-            best_score, best_y = score, y0
-    return best_y
-
-
 def _find_scroll_shift(prev_im, curr_im, header_h, footer_y):
+    """Find exact vertical scroll shift in pixels using full-overlap matching with scrollbar margins cropped.
+
+    Evaluating the entire overlapping viewport (not a single small band) prevents false matches on
+    repeating card lists while remaining fast via coarse-to-fine search.
+    """
     from PIL import ImageChops
     vp_h = footer_y - header_h
     if vp_h < 80:
         return None, 999.0
 
-    ga_full = _to_gray_strip(prev_im, width=64, scale_y=1)
-    gb_full = _to_gray_strip(curr_im, width=64, scale_y=1)
+    w_strip = 96
+    ga_full = _to_gray_strip(prev_im, width=w_strip, scale_y=1, margin_x_pct=0.06)
+    gb_full = _to_gray_strip(curr_im, width=w_strip, scale_y=1, margin_x_pct=0.06)
     vp_diff = ImageChops.difference(
-        ga_full.crop((0, header_h, 64, footer_y)),
-        gb_full.crop((0, header_h, 64, footer_y)),
+        ga_full.crop((0, header_h, w_strip, footer_y)),
+        gb_full.crop((0, header_h, w_strip, footer_y)),
     ).tobytes()
     if (sum(vp_diff) / max(1, len(vp_diff))) < 1.2:
         return 0, 0.0
 
     scale = 4
-    ga_c = _to_gray_strip(prev_im, width=48, scale_y=scale)
-    gb_c = _to_gray_strip(curr_im, width=48, scale_y=scale)
-    hc_top, hc_bot = header_h // scale, footer_y // scale
+    ga_c = _to_gray_strip(prev_im, width=w_strip, scale_y=scale, margin_x_pct=0.06)
+    gb_c = _to_gray_strip(curr_im, width=w_strip, scale_y=scale, margin_x_pct=0.06)
+    hc_top = header_h // scale
+    hc_bot = min(ga_c.size[1], footer_y // scale)
     vpc_h = hc_bot - hc_top
-    band_c = max(16, min(48, vpc_h // 4))
-    band_y_c = _pick_textured_band(gb_c, hc_top, hc_bot, band_c)
-    tmpl_c = gb_c.crop((0, band_y_c, 48, band_y_c + band_c))
-
-    max_shift_c = hc_bot - (band_y_c + band_c)
+    min_ov_c = max(10, vpc_h // 5)
+    max_shift_c = vpc_h - min_ov_c
     if max_shift_c <= 2:
         return None, 999.0
 
+    # Coarse full-overlap scan across every valid shift
     candidates = []
-    for sc in range(2, max_shift_c + 1):
-        patch = ga_c.crop((0, band_y_c + sc, 48, band_y_c + sc + band_c))
-        d = ImageChops.difference(tmpl_c, patch).tobytes()
-        candidates.append((sum(d) / len(d), sc * scale))
+    for sc in range(1, max_shift_c + 1):
+        ov_c = vpc_h - sc
+        pa = ga_c.crop((0, hc_top + sc, w_strip, hc_bot))
+        pb = gb_c.crop((0, hc_top, w_strip, hc_top + ov_c))
+        d = ImageChops.difference(pa, pb).tobytes()
+        candidates.append((sum(d) / max(1, len(d)), sc * scale))
     candidates.sort(key=lambda x: x[0])
 
-    band_h = max(64, min(180, vp_h // 4))
-    band_y = max(header_h, min(footer_y - band_h - 8, band_y_c * scale))
-    tmpl_f = gb_full.crop((0, band_y, 64, band_y + band_h))
-    max_shift = footer_y - (band_y + band_h)
-
+    # Fine full-overlap refinement around top 5 coarse candidates
+    min_ov = max(40, vp_h // 5)
+    max_shift = vp_h - min_ov
     tested, best_shift, best_mae = set(), None, 999.0
-    for _, approx in candidates[:3]:
-        for s in range(max(8, approx - scale * 2), min(max_shift, approx + scale * 2) + 1):
+    for _, approx in candidates[:5]:
+        lo = max(2, approx - scale * 2)
+        hi = min(max_shift, approx + scale * 2)
+        for s in range(lo, hi + 1):
             if s in tested:
                 continue
             tested.add(s)
-            patch = ga_full.crop((0, band_y + s, 64, band_y + s + band_h))
-            d = ImageChops.difference(tmpl_f, patch).tobytes()
-            mae = sum(d) / len(d)
+            ov = vp_h - s
+            ov_a = ga_full.crop((0, header_h + s, w_strip, footer_y))
+            ov_b = gb_full.crop((0, header_h, w_strip, header_h + ov))
+            d = ImageChops.difference(ov_a, ov_b).tobytes()
+            mae = sum(d) / max(1, len(d))
             if mae < best_mae:
                 best_mae, best_shift = mae, s
 
-    if best_shift is None:
-        return None, 999.0
-
-    overlap = vp_h - best_shift
-    if overlap >= 40:
-        ov_a = ga_full.crop((0, header_h + best_shift, 64, footer_y))
-        ov_b = gb_full.crop((0, header_h, 64, header_h + overlap))
-        d = ImageChops.difference(ov_a, ov_b).tobytes()
-        full_mae = sum(d) / len(d)
-    else:
-        full_mae = best_mae
-
-    if full_mae > 14.0:
-        return None, full_mae
-    return best_shift, full_mae
+    if best_shift is None or best_mae > 14.0:
+        return None, best_mae
+    return best_shift, best_mae
 
 
 def _compose_page(header_im, body_im, footer_im):
@@ -961,6 +1093,25 @@ def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, 
 
         tx, ty = coords
         wait_s = max(0.15, int(st.get("wait_ms") or 550) / 1000.0)
+        fill_steps = list(st.get("fill") or [])
+        if fill_steps:
+            fill_cache = top_xml_cache if scroll_before == 0 else [None]
+            for fstep in fill_steps:
+                fcoords = _resolve_state_tap(fstep, target, w, h, fill_cache)
+                if not fcoords:
+                    print(f"WARNING: {state_key} state '{slug}': could not find fill target '{fstep.get('tap')}'",
+                          file=sys.stderr)
+                    continue
+                adb(["shell", "input", "tap", str(fcoords[0]), str(fcoords[1])], target)
+                time.sleep(0.25)
+                encoded = _adb_escape_input_text(fstep.get("text", ""))
+                if encoded:
+                    adb(["shell", "input", "text", encoded], target)
+                    time.sleep(0.25)
+            if st.get("hide_keyboard"):
+                adb(["shell", "input", "keyevent", "4"], target)
+                time.sleep(0.40)
+
         adb(["shell", "input", "tap", str(tx), str(ty)], target)
         time.sleep(wait_s)
 
@@ -998,12 +1149,22 @@ def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, 
                       file=sys.stderr)
 
 
-def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, resume, want_stitch,
+def _warn_scroll_cap(root, state_key, effective_steps, last_step):
+    """Print an agent-visible notice when scroll stops at the page cap before reaching the end."""
+    print(
+        f"SCROLL_CAP_REACHED: {state_key} stopped at cap ({effective_steps} extra page(s); "
+        f"last_step={last_step}) while more content may remain below. "
+        f"Ask the user whether to continue capturing with: "
+        f"{nxt('start', root, '--resume --scroll 3')} (or re-run with a higher --scroll N)."
+    )
+
+
+def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
                         use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None):
     states = list(states or [])
-    need_size = scroll_steps > 0 or resume or bool(states)
+    need_size = (scroll_mode == "auto") or (scroll_steps > 0) or resume or bool(states)
     w, h = _adb_size(target) if need_size else (1080, 2400)
-    cx, y_bot, y_top, dur = w // 2, int(h * 0.78), int(h * 0.20), 1250
+    cx, y_bot, y_top, dur = w // 2, int(h * 0.78), int(h * 0.25), 1250
     cache_dir = os.path.join(root, ".scroll_cache", label, dev_prefix or "default")
 
     for theme in themes:
@@ -1018,10 +1179,38 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             print(f"{state_key}: already reached end of page at step {prev_theme.get('last_step', 0)}, skipping")
             continue
 
+        # Detect exact scrollable container bounds via uiautomator XML (0 tokens)
+        locked_bounds = None
+        effective_steps = scroll_steps
+        if not resume and (scroll_mode == "auto" or scroll_steps > 0):
+            xml_text, xml_err = _try_adb_dump_ui_xml(target)
+            if xml_text:
+                locked_bounds = _detect_scrollable_bounds(xml_text, w, h)
+                if scroll_mode == "auto":
+                    if locked_bounds:
+                        effective_steps = scroll_steps
+                        print(f"{state_key}: auto-scroll detected scrollable region y=[{locked_bounds[0]}..{locked_bounds[1]}] (max {effective_steps} pages)")
+                    else:
+                        effective_steps = 0
+                        print(f"{state_key}: auto-scroll detected static screen (no vertical scroll needed)")
+                elif locked_bounds:
+                    print(f"{state_key}: locked scrollable bounds y=[{locked_bounds[0]}..{locked_bounds[1]}] from Semantics XML")
+            elif scroll_mode == "auto":
+                effective_steps = 0
+                print(f"{state_key}: auto-scroll skipped (uiautomator unavailable: {xml_err}); pass --scroll N to force", file=sys.stderr)
+
+        # Anchor swipe coordinates inside the detected scrollable container so we never drag a sticky header/footer
+        if locked_bounds:
+            lh, lf = locked_bounds
+            lvp = lf - lh
+            t_cx_def, t_y_bot_def, t_y_top_def = cx, int(lh + lvp * 0.80), int(lh + lvp * 0.25)
+        else:
+            t_cx_def, t_y_bot_def, t_y_top_def = cx, y_bot, y_top
+
         if not use_exact:
             if resume and prev_theme:
                 sw = prev_theme.get("swipe", {})
-                t_cx, t_y_bot, t_y_top, t_dur = sw.get("cx", cx), sw.get("y_bot", y_bot), sw.get("y_top", y_top), sw.get("duration_ms", dur)
+                t_cx, t_y_bot, t_y_top, t_dur = sw.get("cx", t_cx_def), sw.get("y_bot", t_y_bot_def), sw.get("y_top", t_y_top_def), sw.get("duration_ms", dur)
                 start_step = int(prev_theme.get("last_step", 0))
                 prior_swipes = int(prev_theme.get("swipes_done", start_step))
                 last_fp = prev_theme.get("last_fingerprint", "")
@@ -1039,7 +1228,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                 prev_fp, swipes_done, swipes_to_unwind = cur_fp, prior_swipes, replayed
                 base_fp = None
             else:
-                t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
+                t_cx, t_y_bot, t_y_top, t_dur = t_cx_def, t_y_bot_def, t_y_top_def, dur
                 start_step = 0
                 prev_bytes = _adb_screencap(target)
                 prev_fp = _content_fingerprint(prev_bytes)
@@ -1053,7 +1242,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                 swipes_done = swipes_to_unwind = 0
 
             reached_end, last_step = False, start_step
-            for i in range(1, scroll_steps + 1):
+            for i in range(1, effective_steps + 1):
                 step = start_step + i
                 _slow_drag_down(t_cx, t_y_bot, t_y_top, t_dur, target)
                 cur_bytes = _adb_screencap(target)
@@ -1072,6 +1261,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                 last_image = os.path.relpath(spath, out_dir)
                 print(f"captured {spath}")
                 prev_fp = cur_fp
+
+            if not reached_end and effective_steps > 0 and (last_step - start_step) >= effective_steps:
+                _warn_scroll_cap(root, state_key, effective_steps, last_step)
 
             scroll_state[state_key] = {
                 "mode": "approximate", "device": target, "screen_size": [w, h],
@@ -1098,12 +1290,14 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
 
         if resume and prev_theme:
             sw = prev_theme.get("swipe", {})
-            t_cx, t_y_bot, t_y_top, t_dur = sw.get("cx", cx), sw.get("y_bot", y_bot), sw.get("y_top", y_top), sw.get("duration_ms", dur)
+            t_cx, t_y_bot, t_y_top, t_dur = sw.get("cx", t_cx_def), sw.get("y_bot", t_y_bot_def), sw.get("y_top", t_y_top_def), sw.get("duration_ms", dur)
             start_step = int(prev_theme.get("last_step", 0))
             prior_swipes = int(prev_theme.get("swipes_done", 0))
             last_fp = prev_theme.get("last_fingerprint", "")
             last_image = prev_theme.get("last_image", os.path.join(state_key, "screen.png"))
             header_h, footer_y = prev_theme.get("header_h"), prev_theme.get("footer_y")
+            if header_h is not None and footer_y is not None:
+                locked_bounds = (header_h, footer_y)
             total_content_px = int(prev_theme.get("total_content_px", 0))
 
             cur_bytes = _adb_screencap(target)
@@ -1122,7 +1316,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             pending_strips = [Image.open(tail_cache).convert("RGB")] if os.path.exists(tail_cache) else []
             stitched_strips = [Image.open(full_cache).convert("RGB")] if (want_stitch and os.path.exists(full_cache)) else []
         else:
-            t_cx, t_y_bot, t_y_top, t_dur = cx, y_bot, y_top, dur
+            t_cx, t_y_bot, t_y_top, t_dur = t_cx_def, t_y_bot_def, t_y_top_def, dur
             start_step = 0
             first_bytes = _adb_screencap(target)
             prev_fp = _content_fingerprint(first_bytes)
@@ -1135,17 +1329,22 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             last_image = os.path.relpath(path, out_dir)
             print(f"captured {path}")
             swipes_done = swipes_to_unwind = total_content_px = 0
-            header_h = footer_y = None
+            header_h, footer_y = locked_bounds if locked_bounds else (None, None)
             pending_strips, stitched_strips = [], []
+            if locked_bounds:
+                total_content_px = footer_y - header_h
+                if want_stitch:
+                    stitched_strips.append(prev_im.crop((0, header_h, prev_im.size[0], footer_y)))
 
         im_w, im_h = prev_im.size
         first_im = prev_im
-        header_im = footer_im = None
+        header_im = prev_im.crop((0, 0, im_w, header_h)) if (header_h is not None and header_h > 0) else None
+        footer_im = prev_im.crop((0, footer_y, im_w, im_h)) if (footer_y is not None and footer_y < im_h) else None
         reached_end, last_step, pages_emitted, raw_swipes = False, start_step, 0, 0
-        max_raw_swipes = max(scroll_steps * 3 + 2, 4) if scroll_steps > 0 else 0
+        max_raw_swipes = max(effective_steps * 3 + 2, 4) if effective_steps > 0 else 0
         new_body_buffer = _vstack(pending_strips) if pending_strips else None
 
-        while pages_emitted < scroll_steps and raw_swipes < max_raw_swipes:
+        while pages_emitted < effective_steps and raw_swipes < max_raw_swipes:
             _slow_drag_down(t_cx, t_y_bot, t_y_top, t_dur, target)
             raw_swipes += 1
             cur_bytes = _adb_screencap(target)
@@ -1156,16 +1355,17 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                 break
 
             curr_im = Image.open(io.BytesIO(cur_bytes)).convert("RGB")
-            det_h, det_f = _detect_static_chrome(prev_im, curr_im)
-            if header_h is None:
-                header_h, footer_y = det_h, det_f
-                if not resume:
-                    total_content_px = footer_y - header_h
-                    if want_stitch:
-                        stitched_strips.append(first_im.crop((0, header_h, im_w, footer_y)))
-            else:
-                header_h = min(header_h, det_h)
-                footer_y = max(footer_y, det_f)
+            if not locked_bounds:
+                det_h, det_f = _detect_static_chrome(prev_im, curr_im)
+                if header_h is None:
+                    header_h, footer_y = det_h, det_f
+                    if not resume:
+                        total_content_px = footer_y - header_h
+                        if want_stitch:
+                            stitched_strips.append(first_im.crop((0, header_h, im_w, footer_y)))
+                else:
+                    header_h = min(header_h, det_h)
+                    footer_y = max(footer_y, det_f)
 
             vp_h = footer_y - header_h
             shift_px, mae = _find_scroll_shift(prev_im, curr_im, header_h, footer_y)
@@ -1201,7 +1401,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             header_im = curr_im.crop((0, 0, im_w, header_h)) if header_h > 0 else None
             footer_im = curr_im.crop((0, footer_y, im_w, im_h)) if footer_y < im_h else None
 
-            while new_body_buffer is not None and new_body_buffer.size[1] >= vp_h and pages_emitted < scroll_steps:
+            while new_body_buffer is not None and new_body_buffer.size[1] >= vp_h and pages_emitted < effective_steps:
                 page_body = new_body_buffer.crop((0, 0, im_w, vp_h))
                 rem_h = new_body_buffer.size[1] - vp_h
                 new_body_buffer = new_body_buffer.crop((0, vp_h, im_w, new_body_buffer.size[1])) if rem_h > 0 else None
@@ -1211,11 +1411,11 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
                 _compose_page(header_im, page_body, footer_im).save(spath, optimize=True)
                 taken.append((spath, theme, f"scroll-{last_step}", target))
                 last_image = os.path.relpath(spath, out_dir)
-                print(f"captured {spath} (exact, 0px overlap, shift={shift_px}px)")
+                print(f"captured {spath} (exact, 0px overlap, shift={shift_px}px, mae={mae:.1f})")
 
             prev_im, prev_fp = curr_im, cur_fp
 
-        if reached_end and new_body_buffer is not None and new_body_buffer.size[1] >= 24 and pages_emitted < scroll_steps:
+        if reached_end and new_body_buffer is not None and new_body_buffer.size[1] >= 24 and pages_emitted < effective_steps:
             if header_h is None:
                 header_h, footer_y = int(im_h * 0.10), int(im_h * 0.90)
             header_im = header_im or (prev_im.crop((0, 0, im_w, header_h)) if header_h > 0 else None)
@@ -1228,6 +1428,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             last_image = os.path.relpath(spath, out_dir)
             print(f"captured {spath} (exact final tail, {new_body_buffer.size[1]}px new content)")
             new_body_buffer = None
+
+        if not reached_end and effective_steps > 0 and (pages_emitted >= effective_steps or raw_swipes >= max_raw_swipes):
+            _warn_scroll_cap(root, state_key, effective_steps, last_step)
 
         if new_body_buffer is not None and not reached_end:
             new_body_buffer.save(tail_cache)
@@ -1252,6 +1455,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
 
         scroll_state[state_key] = {
             "mode": "exact-pixel", "device": target, "screen_size": [im_w, im_h],
+            "bounds_source": "semantics-xml" if locked_bounds else "pixel-diff",
             "swipe": {"cx": t_cx, "y_bot": t_y_bot, "y_top": t_y_top, "duration_ms": t_dur},
             "header_h": header_h, "footer_y": footer_y, "last_step": last_step,
             "swipes_done": swipes_done, "total_content_px": total_content_px,
@@ -1269,6 +1473,44 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_steps, r
             _capture_interactive_states(states, target, theme, state_key, theme_dir, im_w, im_h, base_fp, taken)
 
     adb(["shell", "cmd", "uimode", "night", "no"], target)
+
+
+def _detect_duplicate_dark_theme(light_path, dark_path, threshold=0.985):
+    """Compare the interior app area of light vs dark captures (0 tokens).
+
+    Crops out OS status bar (top 10%), bottom nav bar (bottom 14%), and right-edge
+    system handles (right 10%) so only the Flutter app surface is compared.
+    Returns (is_duplicate: bool, similarity: float in [0.0, 1.0]).
+    """
+    if not (os.path.exists(light_path) and os.path.exists(dark_path)):
+        return False, 0.0
+    if _has_pillow():
+        try:
+            from PIL import Image, ImageChops
+            with Image.open(light_path) as im_l, Image.open(dark_path) as im_d:
+                im_l = im_l.convert("RGB")
+                im_d = im_d.convert("RGB")
+                if im_l.size != im_d.size:
+                    im_d = im_d.resize(im_l.size)
+                w, h = im_l.size
+                box = (int(w * 0.05), int(h * 0.10), int(w * 0.90), int(h * 0.86))
+                if box[2] > box[0] and box[3] > box[1]:
+                    im_l = im_l.crop(box)
+                    im_d = im_d.crop(box)
+                im_l = im_l.resize((120, 200))
+                im_d = im_d.resize((120, 200))
+                diff = ImageChops.difference(im_l, im_d)
+                hist = diff.histogram()
+                total_vals = 120 * 200 * 3
+                mean_diff = sum((i % 256) * c for i, c in enumerate(hist)) / max(1, total_vals)
+                sim = max(0.0, min(1.0, 1.0 - (mean_diff / 255.0)))
+                return sim >= threshold, sim
+        except Exception:
+            pass
+    # Fallback without Pillow: compare content fingerprints
+    with open(light_path, "rb") as fh_l, open(dark_path, "rb") as fh_d:
+        same = _content_fingerprint(fh_l.read()) == _content_fingerprint(fh_d.read())
+    return same, (1.0 if same else 0.0)
 
 
 def cmd_shots(args):
@@ -1303,7 +1545,8 @@ def cmd_shots(args):
     states = cfg.get("states") or []
     out_dir = os.path.join(root, "shots", label)
     os.makedirs(out_dir, exist_ok=True)
-    scroll_steps = getattr(args, "scroll", 0) or 0
+
+    scroll_mode, scroll_steps = _parse_scroll_arg(getattr(args, "scroll", "auto"))
     resume = bool(getattr(args, "resume", False))
     want_stitch = bool(getattr(args, "stitch", False))
     state_path = os.path.join(out_dir, "scroll_state.json")
@@ -1311,11 +1554,12 @@ def cmd_shots(args):
     if resume and not scroll_state:
         die(f"no saved scroll state in {state_path}; capture without --resume first")
     if resume and scroll_steps <= 0:
-        scroll_steps = 1
+        scroll_mode, scroll_steps = "fixed", 1
 
-    use_exact = (scroll_steps > 0 or resume or want_stitch) and _has_pillow()
-    if (scroll_steps > 0 or resume or want_stitch) and not use_exact:
-        print("WARNING: Pillow not installed; using approximate scroll. Run `pip install Pillow` for exact pages.", file=sys.stderr)
+    want_scroll = (scroll_mode == "auto") or (scroll_steps > 0) or resume or want_stitch
+    use_exact = want_scroll and _has_pillow()
+    if want_scroll and not use_exact:
+        print("WARNING: Pillow not installed; using approximate scroll. Run `pip install Pillow` for exact 0px-overlap pages.", file=sys.stderr)
 
     manifest_path = os.path.join(out_dir, "manifest.json")
     existing_manifest = load(manifest_path, {}) if resume else {}
@@ -1330,9 +1574,42 @@ def cmd_shots(args):
         elif len(targets) > 1 and dev_prefix == "device" and sum(1 for d in targets if not d.startswith("emulator-")) > 1:
             dev_prefix = dev.replace(":", "_")
         _capture_for_device(
-            root, label, dev, dev_prefix, themes, scroll_steps, resume, want_stitch,
+            root, label, dev, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
             use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=states,
         )
+
+    # 0-token fake-dark-mode detection: if app ignores system uimode, drop duplicate dark captures
+    if "light" in themes and "dark" in themes and not getattr(args, "keep_duplicate_dark", False):
+        keep_taken = []
+        dup_prefixes = set()
+        for dev in targets:
+            dev_prefix = ("emu" if dev.startswith("emulator-") else "device") if len(targets) > 1 else ""
+            if len(targets) > 1 and dev_prefix == "emu" and sum(1 for d in targets if d.startswith("emulator-")) > 1:
+                dev_prefix = dev.replace(":", "_")
+            elif len(targets) > 1 and dev_prefix == "device" and sum(1 for d in targets if not d.startswith("emulator-")) > 1:
+                dev_prefix = dev.replace(":", "_")
+            l_base = os.path.join(out_dir, dev_prefix, "light", "screen.png") if dev_prefix else os.path.join(out_dir, "light", "screen.png")
+            d_base = os.path.join(out_dir, dev_prefix, "dark", "screen.png") if dev_prefix else os.path.join(out_dir, "dark", "screen.png")
+            is_dup, sim = _detect_duplicate_dark_theme(l_base, d_base)
+            if is_dup:
+                dup_prefixes.add(dev)
+                print(
+                    f"WARNING: dark theme did not change the app UI ({sim * 100:.1f}% identical to light) — "
+                    f"app likely ignores system `uimode`. Dropping duplicate dark capture(s) to save reviewer tokens "
+                    f"(pass --keep-duplicate-dark to retain).",
+                    file=sys.stderr,
+                )
+                d_dir = os.path.dirname(d_base)
+                if os.path.isdir(d_dir):
+                    shutil.rmtree(d_dir, ignore_errors=True)
+        if dup_prefixes:
+            for item in taken:
+                if item[1] == "dark" and item[3] in dup_prefixes:
+                    continue
+                keep_taken.append(item)
+            taken = keep_taken
+            if len(dup_prefixes) == len(targets):
+                themes = [t for t in themes if t != "dark"]
 
     manifest = {
         "label": label,
@@ -1933,6 +2210,7 @@ def cmd_start(args):
         cmd_shots(argparse.Namespace(
             run_dir=root, label=label, both=args.both, emu=args.emu, device=args.device,
             scroll=args.scroll, resume=args.resume, stitch=args.stitch, themes=args.themes,
+            keep_duplicate_dark=bool(getattr(args, "keep_duplicate_dark", False)),
         ))
     print()
 
@@ -2092,6 +2370,10 @@ PREFLIGHT_RULES = [
 ]
 
 
+TRANSIENT_TIMER_RE = re.compile(r"\b(Future\.delayed|Timer(?:\.periodic)?)\s*\(")
+TRANSIENT_NAV_RE = re.compile(r"\b(pushReplacement|pushAndRemoveUntil|goNamed|shouldNavigate|context\.go)\b")
+
+
 def cmd_preflight(args):
     target = args.target
     dart_files = []
@@ -2107,12 +2389,21 @@ def cmd_preflight(args):
 
     issues = []
     for path in dart_files:
-        text = open(path, encoding="utf-8", errors="ignore").read()
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
         lines = text.splitlines()
         if "Scaffold(" in text and "SafeArea(" not in text:
             issues.append((path, 1, "missing-safearea", "Scaffold found without SafeArea; verify status/gesture bar insets."))
         if "MaterialApp(" in text and "debugShowCheckedModeBanner: false" not in text:
             issues.append((path, 1, "debug-banner", "MaterialApp without `debugShowCheckedModeBanner: false`; banner leaks into shots."))
+        is_splash_or_timed = bool(TRANSIENT_TIMER_RE.search(text)) or ("splash" in os.path.basename(path).lower())
+        if is_splash_or_timed and TRANSIENT_NAV_RE.search(text) and "HILLCLIMB_HOLD" not in text:
+            issues.append((
+                path, 1, "transient-screen",
+                "Auto-navigating/timed screen detected; guard navigation with "
+                "`if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;` and run with "
+                "`--dart-define=HILLCLIMB_HOLD=true` during capture.",
+            ))
         for idx, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith("//"):
@@ -2582,7 +2873,6 @@ def cmd_compare_html(args):
                              "<button type='button' class='cmp-tab active' data-mode='slider'>Slider</button>"
                              "<button type='button' class='cmp-tab' data-mode='hold'>Hold</button>"
                              f"{diff_tab}</span>{pct_badge}</figcaption>")
-                # Mode 1: Interactive Curtain Slider
                 parts.append("<div class='cmp-pane active' data-mode='slider'>"
                              "<div class='cmp-slider-wrap' style='--pos:50%'>"
                              f"<img src='{_esc(new_src)}' alt='after {_esc(rel)}'>"
@@ -2592,14 +2882,12 @@ def cmd_compare_html(args):
                              f"<span class='cmp-tag right'>After (r{_esc(target_label)})</span>"
                              "<input type='range' class='cmp-range' min='0' max='100' value='50' aria-label='Before/After slider'>"
                              "</div></div>")
-                # Mode 2: Hold-to-peek Before/After toggle
                 parts.append("<div class='cmp-pane' data-mode='hold'>"
                              "<div class='cmp-hold-wrap'>"
                              f"<img class='cmp-hold-after' src='{_esc(new_src)}' alt='after {_esc(rel)}'>"
                              f"<img class='cmp-hold-before' src='{_esc(old_src)}' alt='before {_esc(rel)}'>"
                              "<span class='cmp-hold-hint'>Press &amp; hold to view Before</span>"
                              "</div></div>")
-                # Mode 3: 2-Color Directional Diff Heatmap (status/nav masked)
                 if diff_src:
                     parts.append("<div class='cmp-pane' data-mode='diff'>"
                                  f"<img class='lb-zoomable' src='{_esc(diff_src)}' alt='diff {_esc(rel)}'>"
@@ -2712,14 +3000,21 @@ def main():
     s.add_argument("--tap-rel", help="relative screen coordinates X,Y (0.0..1.0) for icon-only buttons")
     s.add_argument("--reset", default="back", help="how to return to base screen: back | tap_again | tap:<label> | none")
     s.add_argument("--scroll-before", type=int, default=0, help="scroll down N swipes before tapping (for below-the-fold triggers)")
+    s.add_argument("--fill", action="append", metavar="TARGET=TEXT",
+                   help="fill text into an input before tapping trigger (repeatable; TARGET is #N, label, or X,Y)")
+    s.add_argument("--hide-keyboard", action="store_true",
+                   help="dismiss soft keyboard (BACK) after --fill steps and before tapping trigger")
     s.add_argument("--wait-ms", type=int, default=550, help="animation settle delay in ms (default: 550)")
     s.set_defaults(fn=cmd_state)
 
     s = sub.add_parser("shots"); s.add_argument("run_dir"); s.add_argument("label")
     s.add_argument("--themes", help="comma-separated themes: light, dark, or light,dark")
-    s.add_argument("--scroll", nargs="?", const=1, default=0, type=int)
+    s.add_argument("--scroll", nargs="?", const="auto", default="auto",
+                   help="scroll mode: auto (default, detects scrollable screens up to 5 pages), 0/off, or N pages")
     s.add_argument("--resume", action="store_true")
     s.add_argument("--stitch", action="store_true")
+    s.add_argument("--keep-duplicate-dark", action="store_true",
+                   help="keep dark capture even when identical to light (app ignores system uimode)")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
     g.add_argument("--emu", action="store_true"); g.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_shots)
@@ -2744,13 +3039,16 @@ def main():
     s = sub.add_parser("start"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--label"); s.add_argument("--themes")
     s.add_argument("--no-compare", action="store_true"); s.add_argument("--golden", action="store_true")
-    s.add_argument("--scroll", nargs="?", const=1, default=0, type=int)
+    s.add_argument("--scroll", nargs="?", const="auto", default="auto",
+                   help="scroll mode: auto (default, detects scrollable screens up to 5 pages), 0/off, or N pages")
     s.add_argument("--resume", action="store_true"); s.add_argument("--stitch", action="store_true")
     s.add_argument("--fast", action="store_true", help="blind A/B compare only (skip scoring pass)")
     s.add_argument("--kept", help="kept round to compare against")
     s.add_argument("--strict-delta", action="store_true", help="upload changed captures only without base screen theme context")
     s.add_argument("--all-states", action="store_true", help="upload all states even if unchanged (disables delta token filter)")
     s.add_argument("--no-clip", action="store_true", help="do not copy prompt to clipboard")
+    s.add_argument("--keep-duplicate-dark", action="store_true",
+                   help="keep dark capture even when identical to light (app ignores system uimode)")
     s.add_argument("--lint-path", help="path the free design lint scans (default: lib)")
     s.add_argument("--strict", action="store_true", help="abort before capture while lint finds a suspect")
     s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="optional automated vision API call")
