@@ -36,6 +36,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -1159,6 +1160,93 @@ def _warn_scroll_cap(root, state_key, effective_steps, last_step):
     )
 
 
+_VM_URL_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost):(\d+)(/[^\s'\"<>]*)?")
+
+
+def _discover_vm_service(target=None):
+    """Best-effort discovery of a running Flutter app's Dart VM Service URL (0 tokens).
+
+    Returns (http_base_url, forwarded_local_port_or_None). Never exits on failure.
+    """
+    env_url = (os.environ.get("HILLCLIMB_VM_SERVICE") or "").strip()
+    if env_url:
+        base = env_url.replace("ws://", "http://").replace("wss://", "https://")
+        if base.endswith("/ws"):
+            base = base[:-3]
+        if not base.endswith("/"):
+            base += "/"
+        return base, None
+
+    try:
+        res = adb(["logcat", "-d", "-s", "flutter"], target)
+        if res.returncode != 0:
+            return None, None
+        text = (res.stdout or b"").decode("utf-8", errors="ignore")
+        matches = _VM_URL_RE.findall(text)
+        if not matches:
+            return None, None
+        remote_port, auth_path = matches[-1]
+        auth_path = auth_path or "/"
+        if not auth_path.endswith("/"):
+            auth_path += "/"
+        fwd = adb(["forward", "tcp:0", f"tcp:{remote_port}"], target)
+        if fwd.returncode != 0:
+            return None, None
+        local_port = (fwd.stdout or b"").decode("utf-8", errors="ignore").strip()
+        if not local_port.isdigit():
+            return None, None
+        return f"http://127.0.0.1:{local_port}{auth_path}", local_port
+    except Exception:
+        return None, None
+
+
+def _vm_service_call_extension(http_base, ext_name, params=None, timeout=3.0):
+    """Invoke a Dart VM Service extension over HTTP JSON-RPC (Python stdlib only).
+
+    Returns True when the extension exists and responds without error, False otherwise.
+    """
+    if not http_base:
+        return False
+    try:
+        req = urllib.request.Request(f"{http_base}getVM", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            vm_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        isolates = (vm_data.get("result") or {}).get("isolates") or []
+        if not isolates:
+            return False
+        isolate_id = isolates[0].get("id")
+        if not isolate_id:
+            return False
+        q = {"isolateId": isolate_id}
+        for k, v in (params or {}).items():
+            q[str(k)] = str(v)
+        qs = urllib.parse.urlencode(q)
+        ext_req = urllib.request.Request(f"{http_base}{ext_name}?{qs}", method="GET")
+        with urllib.request.urlopen(ext_req, timeout=timeout) as resp:
+            ext_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        return "error" not in ext_data and "result" in ext_data
+    except Exception:
+        return False
+
+
+def _cleanup_vm_forward(local_port, target=None):
+    if local_port:
+        try:
+            adb(["forward", "--remove", f"tcp:{local_port}"], target)
+        except Exception:
+            pass
+
+
+def _switch_app_theme(target, theme, vm_base=None):
+    """Switch app theme: tries in-app `ext.hillclimb.setTheme` first, falls back to Android `uimode`."""
+    if vm_base and _vm_service_call_extension(vm_base, "ext.hillclimb.setTheme", {"mode": theme}):
+        time.sleep(0.45)
+        return "vm-extension"
+    adb(["shell", "cmd", "uimode", "night", "yes" if theme == "dark" else "no"], target)
+    time.sleep(1.2)
+    return "uimode"
+
+
 def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
                         use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None):
     states = list(states or [])
@@ -1166,13 +1254,17 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
     w, h = _adb_size(target) if need_size else (1080, 2400)
     cx, y_bot, y_top, dur = w // 2, int(h * 0.78), int(h * 0.25), 1250
     cache_dir = os.path.join(root, ".scroll_cache", label, dev_prefix or "default")
+    vm_base, vm_local_port = _discover_vm_service(target)
+    used_vm_theme = False
 
     for theme in themes:
         state_key = f"{dev_prefix}/{theme}" if dev_prefix else theme
         theme_dir = os.path.join(out_dir, dev_prefix, theme) if dev_prefix else os.path.join(out_dir, theme)
         os.makedirs(theme_dir, exist_ok=True)
-        adb(["shell", "cmd", "uimode", "night", "yes" if theme == "dark" else "no"], target)
-        time.sleep(1.2)
+        mode_src = _switch_app_theme(target, theme, vm_base=vm_base)
+        if mode_src == "vm-extension":
+            used_vm_theme = True
+            print(f"{state_key}: switched theme in-app via ext.hillclimb.setTheme")
 
         prev_theme = scroll_state.get(state_key, {}) if resume else {}
         if resume and prev_theme.get("reached_end"):
@@ -1472,6 +1564,9 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
         if not resume and states:
             _capture_interactive_states(states, target, theme, state_key, theme_dir, im_w, im_h, base_fp, taken)
 
+    if used_vm_theme and vm_base:
+        _vm_service_call_extension(vm_base, "ext.hillclimb.setTheme", {"mode": "light"})
+    _cleanup_vm_forward(vm_local_port, target)
     adb(["shell", "cmd", "uimode", "night", "no"], target)
 
 
@@ -1596,7 +1691,7 @@ def cmd_shots(args):
                 print(
                     f"WARNING: dark theme did not change the app UI ({sim * 100:.1f}% identical to light) — "
                     f"app likely ignores system `uimode`. Dropping duplicate dark capture(s) to save reviewer tokens "
-                    f"(pass --keep-duplicate-dark to retain).",
+                    f"(register `ext.hillclimb.setTheme` in kDebugMode for in-app switching, or pass --keep-duplicate-dark).",
                     file=sys.stderr,
                 )
                 d_dir = os.path.dirname(d_base)
@@ -2388,9 +2483,15 @@ def cmd_preflight(args):
         die(f"preflight: path not found or not a .dart file/dir: {target}")
 
     issues = []
+    has_theme_hook = False
+    dark_theme_app_files = []
     for path in dart_files:
         with open(path, encoding="utf-8", errors="ignore") as fh:
             text = fh.read()
+        if "ext.hillclimb.setTheme" in text:
+            has_theme_hook = True
+        if "MaterialApp(" in text and "darkTheme:" in text:
+            dark_theme_app_files.append(path)
         lines = text.splitlines()
         if "Scaffold(" in text and "SafeArea(" not in text:
             issues.append((path, 1, "missing-safearea", "Scaffold found without SafeArea; verify status/gesture bar insets."))
@@ -2411,6 +2512,13 @@ def cmd_preflight(args):
             for code, rx, msg in PREFLIGHT_RULES:
                 if rx.search(line):
                     issues.append((path, idx, code, msg))
+
+    if dark_theme_app_files and not has_theme_hook:
+        issues.append((
+            dark_theme_app_files[0], 1, "missing-theme-hook",
+            "MaterialApp defines `darkTheme:` without `ext.hillclimb.setTheme`; add a standalone "
+            "kDebugMode extension file (never overwrite existing kDebugMode code) for instant in-app dark capture.",
+        ))
 
     if not issues:
         print(f"preflight OK: checked {len(dart_files)} file(s), 0 UI warnings.")

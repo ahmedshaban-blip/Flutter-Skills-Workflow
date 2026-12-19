@@ -46,7 +46,21 @@ if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;
 ```
 Then run with `flutter run --dart-define=HILLCLIMB_HOLD=true` during the climb so the screen stays frozen for clean capture with zero manual code edits or reverts.
 
-**Duplicate dark-mode guard (0 tokens):** After capturing `light` and `dark`, `hc start` compares the app interior (ignoring status/nav bars and edge handles). If the app ignores Android's system `uimode` and both captures are >98.5% identical, the duplicate `dark` capture is dropped automatically so reviewer vision tokens are not wasted (pass `--keep-duplicate-dark` to retain).
+**In-app theme switching (0 tokens, works on any Flutter app):** `hc start` automatically looks for a debug-only `ext.hillclimb.setTheme` Dart VM Service extension (`mode`: `light` | `dark` | `system`) to switch themes inside the running app on any screen (even Login or Splash).
+
+When `hc preflight` flags `[missing-theme-hook]` or `hc start` warns that `dark` matched `light`, **offer to add the hook automatically** following these strict non-destructive rules:
+1. **Never overwrite or remove** any existing `kDebugMode` blocks, `registerExtension(...)` calls, or debug setup in the project — always append additively.
+2. Create a dedicated standalone helper file (e.g. `lib/app/hillclimb_debug_extensions.dart`) guarded by `if (!kDebugMode) return;` and a `bool _registered = false;` idempotency guard (so Hot Reload never throws an already-registered error).
+3. Wire it to the repo's existing theme state manager (`Cubit`/`Bloc`, `Riverpod`, `Provider`/`ChangeNotifier`, `ValueNotifier`, or `GetX`) via a single additive call next to `MaterialApp`.
+```dart
+if (kDebugMode) {
+  developer.registerExtension('ext.hillclimb.setTheme', (_, params) async {
+    onThemeMode(params['mode'] ?? 'light');
+    return developer.ServiceExtensionResponse.result('{"ok":true}');
+  });
+}
+```
+If the extension is not registered in the project, `hc start` silently falls back to Android `cmd uimode night yes/no`. If the app also ignores system `uimode` and `dark` is >98.5% identical to `light` (ignoring OS status/nav bars and edge handles), the duplicate `dark` capture is dropped automatically so reviewer vision tokens are not wasted (pass `--keep-duplicate-dark` to retain).
 
 **Interactive state safety:** Before registering a button whose label suggests a mutating or destructive action (e.g. `Delete`, `Logout`, `Submit`), confirm with the user whether it opens a safe confirmation dialog first. If it does, register it with `--reset back` or `--reset "tap:Cancel"` — never automate tapping the destructive confirm action.
 

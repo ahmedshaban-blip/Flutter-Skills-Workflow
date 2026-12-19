@@ -992,6 +992,52 @@ class M13SmartCaptureGuards(Fixture):
         self.assertFalse(is_dup2)
         self.assertLess(sim2, 0.50)
 
+    def test_switch_app_theme_prefers_vm_extension_and_falls_back_to_uimode(self):
+        adb_calls = []
+
+        def fake_adb(args, dev=None):
+            adb_calls.append(list(args))
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        # Case 1: VM extension registered -> switches in-app without calling uimode
+        with mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_vm_service_call_extension", return_value=True) as mock_vm, \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            src = hc._switch_app_theme("device-1", "dark", vm_base="http://127.0.0.1:9999/tok/")
+        self.assertEqual(src, "vm-extension")
+        mock_vm.assert_called_once_with("http://127.0.0.1:9999/tok/", "ext.hillclimb.setTheme", {"mode": "dark"})
+        self.assertEqual(adb_calls, [])
+
+        # Case 2: Extension not registered (new project without the 5 lines) -> graceful fallback to uimode
+        with mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_vm_service_call_extension", return_value=False), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            src2 = hc._switch_app_theme("device-1", "dark", vm_base="http://127.0.0.1:9999/tok/")
+        self.assertEqual(src2, "uimode")
+        self.assertIn(["shell", "cmd", "uimode", "night", "yes"], adb_calls)
+
+    def test_preflight_flags_missing_theme_hook_only_until_registered(self):
+        app_dir = os.path.join(self.tmp, "app_pkg")
+        os.makedirs(app_dir, exist_ok=True)
+        app_file = os.path.join(app_dir, "my_app.dart")
+        with open(app_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Widget build(c) => MaterialApp(debugShowCheckedModeBanner: false, "
+                "theme: t1, darkTheme: t2, home: h);\n"
+            )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            hc.cmd_preflight(hc.argparse.Namespace(target=app_dir, strict=False))
+        self.assertIn("missing-theme-hook", buf.getvalue())
+
+        # Adding standalone additive debug file silences the warning
+        with open(os.path.join(app_dir, "hillclimb_debug_extensions.dart"), "w", encoding="utf-8") as fh:
+            fh.write("void reg() { registerExtension('ext.hillclimb.setTheme', (_, p) async => r); }\n")
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            hc.cmd_preflight(hc.argparse.Namespace(target=app_dir, strict=False))
+        self.assertNotIn("missing-theme-hook", buf2.getvalue())
+
 
 # ---------- entry point ----------
 
