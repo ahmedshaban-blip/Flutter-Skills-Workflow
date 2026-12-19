@@ -38,7 +38,11 @@ hc state add "filter-sheet" --pick 2 --reset back  # registers state #2; capture
 hc state add "details-card" --tap "Details" --reset tap_again
 hc state add "footer-sheet" --tap "Terms" --scroll-before 1 --reset back   # for triggers below the fold
 hc state add "step-2" --pick 4 --fill "#2=Ahmed Test" --fill "#3=a@b.com" --hide-keyboard --reset back  # multi-step form
+hc state add "delete-cv-dialog" --pre-tap "More Options" --tap "Delete CV" --reset back:2  # nested dialog/sheet/drawer/menu/tab
+hc state add "save-sheet" --tap "Save|حفظ" --reset back                                     # multi-locale aliases (LTR + RTL)
 ```
+
+**Interactive state safety & reliability (enforced at 0 tokens):** `--pre-tap` works for **any** nested UI (sheets, dialogs, drawers, popup menus, tabs, sub-screens) and accepts `rel:X,Y`, `X,Y`, `#N`, or multi-locale `|` aliases (`"Save|حفظ"`). Relative coordinates mirror automatically across LTR/RTL locales, frames wait until visually settled (preventing blank async PDF/animation captures), unchanged taps retry once and skip fake captures, `back:N` stops early as soon as the base screen returns, and a failed reset aborts remaining states so wrong screens are never tapped. For buttons whose label matches a destructive keyword (`Delete`, `Logout`, `Sign Out`, `حذف`, `خروج`), `hc state add` **blocks** `--reset none` / `--reset tap_again` and requires a safe dismiss (`--reset back`, `--reset back:2`, or `--reset "tap:Cancel"`). Always confirm the button opens a confirmation dialog/sheet first — never automate a direct delete/logout action.
 
 **Transient / auto-navigating screens (e.g. `SplashScreen`):** `hc preflight` flags timed navigation with `[transient-screen]`. Guard the navigation with a compile-time define that compiles out in release builds:
 ```dart
@@ -46,16 +50,22 @@ if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;
 ```
 Then run with `flutter run --dart-define=HILLCLIMB_HOLD=true` during the climb so the screen stays frozen for clean capture with zero manual code edits or reverts.
 
-**In-app theme switching (0 tokens, works on any Flutter app):** `hc start` automatically looks for a debug-only `ext.hillclimb.setTheme` Dart VM Service extension (`mode`: `light` | `dark` | `system`) to switch themes inside the running app on any screen (even Login or Splash).
+**In-app theme & locale switching (0 tokens, works on any Flutter app):** `hc start` automatically looks for debug-only Dart VM Service extensions:
+- `ext.hillclimb.setTheme` (`mode`: `light` | `dark` | `system`) — switches themes inside the running app on any screen (even Login or Splash).
+- `ext.hillclimb.setLocale` (`code`: e.g. `en` | `ar`) — activated when `--locales en,ar` is passed to `plan`/`start`/`shots`, capturing LTR + RTL automatically in the same run (silently falls back to the current locale if not registered).
 
 When `hc preflight` flags `[missing-theme-hook]` or `hc start` warns that `dark` matched `light`, **offer to add the hook automatically** following these strict non-destructive rules:
 1. **Never overwrite or remove** any existing `kDebugMode` blocks, `registerExtension(...)` calls, or debug setup in the project — always append additively.
 2. Create a dedicated standalone helper file (e.g. `lib/app/hillclimb_debug_extensions.dart`) guarded by `if (!kDebugMode) return;` and a `bool _registered = false;` idempotency guard (so Hot Reload never throws an already-registered error).
-3. Wire it to the repo's existing theme state manager (`Cubit`/`Bloc`, `Riverpod`, `Provider`/`ChangeNotifier`, `ValueNotifier`, or `GetX`) via a single additive call next to `MaterialApp`.
+3. Wire both `ext.hillclimb.setTheme` and (if the app is localized) `ext.hillclimb.setLocale` to the repo's existing state manager (`Cubit`/`Bloc`, `Riverpod`, `Provider`/`ChangeNotifier`, `ValueNotifier`, or `GetX`) via a single additive call next to `MaterialApp`.
 ```dart
 if (kDebugMode) {
   developer.registerExtension('ext.hillclimb.setTheme', (_, params) async {
     onThemeMode(params['mode'] ?? 'light');
+    return developer.ServiceExtensionResponse.result('{"ok":true}');
+  });
+  developer.registerExtension('ext.hillclimb.setLocale', (_, params) async {
+    onLocale(params['code'] ?? 'en');
     return developer.ServiceExtensionResponse.result('{"ok":true}');
   });
 }

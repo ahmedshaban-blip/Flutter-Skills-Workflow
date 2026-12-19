@@ -321,16 +321,38 @@ def _make_diff_heatmap(old_path, new_path, out_path):
         return False, 0.0
 
 
+def parse_locales(raw, cfg=None):
+    """Parse comma-separated locale codes like 'en,ar' (or read from config). Empty = current app locale."""
+    if raw is not None and str(raw).strip():
+        vals = [c.strip().lower() for c in str(raw).split(",") if c.strip()]
+        seen, out = set(), []
+        for v in vals:
+            if v not in seen:
+                seen.add(v)
+                out.append(v)
+        return out
+    if cfg and cfg.get("locales"):
+        return list(cfg["locales"])
+    return []
+
+
 # ---------- plan & settle ----------
 
 def cmd_plan(args):
     root = args.run_dir
     cfg_path = os.path.join(root, "config.json")
     themes = parse_themes(getattr(args, "themes", None))
+    locales = parse_locales(getattr(args, "locales", None))
     if os.path.exists(cfg_path):
         cfg = load(cfg_path)
+        changed = False
         if getattr(args, "themes", None):
             cfg["themes"] = themes
+            changed = True
+        if getattr(args, "locales", None):
+            cfg["locales"] = locales
+            changed = True
+        if changed:
             dump(cfg_path, cfg)
         print(f"run already planned: {root}")
     else:
@@ -340,6 +362,7 @@ def cmd_plan(args):
             "criteria": criteria,
             "rounds": args.rounds,
             "themes": themes,
+            "locales": locales,
             "states": [],
             "settled": [],
             "created": now(),
@@ -350,6 +373,8 @@ def cmd_plan(args):
     print(f"screen   : {cfg['screen']}")
     print(f"criteria : {', '.join(cfg['criteria']) or '(not set yet)'}")
     print(f"themes   : {', '.join(cfg.get('themes', DEFAULT_THEMES))}")
+    if cfg.get("locales"):
+        print(f"locales  : {', '.join(cfg['locales'])}")
     print(f"states   : {len(cfg.get('states') or [])} interactive state(s)")
     print(f"budget   : {cfg['rounds']} rounds")
     print(f"shots go : {os.path.join(root, 'shots')}/<label>/<theme>/")
@@ -647,6 +672,41 @@ def _parse_rel_pair(raw):
     return [round(rx, 4), round(ry, 4)]
 
 
+_DESTRUCTIVE_LABEL_RE = re.compile(
+    r"\b(delete|remove|logout|log\s*out|sign\s*out|erase|destroy|deactivate|wipe)\b|حذف|تسجيل\s*الخروج|خروج",
+    re.I,
+)
+
+
+def _parse_tap_spec(raw, disc):
+    """Parse a single tap target: #N (discovered index), X,Y (relative), or label."""
+    s = str(raw).strip()
+    if not s:
+        die("empty --pre-tap target")
+    if s.startswith("#") and s[1:].isdigit():
+        if not disc or not disc.get("elements"):
+            die("--pre-tap with #N requires discovered.json; run `discover` first")
+        idx = int(s[1:])
+        match = next((e for e in disc["elements"] if int(e.get("index", 0)) == idx), None)
+        if not match:
+            die(f"--pre-tap element #{idx} not found in discovered.json (valid: 1..{len(disc['elements'])})")
+        item = {"tap_type": match["tap_type"], "tap": match["target"]}
+        if match.get("rel"):
+            item["tap_rel"] = match["rel"]
+        return item
+    if "," in s:
+        coord_s = s[4:].strip() if s.lower().startswith("rel:") else s
+        parts = [p.strip() for p in coord_s.split(",")]
+        if len(parts) == 2:
+            try:
+                rx, ry = float(parts[0]), float(parts[1])
+                if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+                    return {"tap_type": "rel", "tap": f"{round(rx, 4)},{round(ry, 4)}", "tap_rel": [round(rx, 4), round(ry, 4)]}
+            except ValueError:
+                pass
+    return {"tap_type": "label", "tap": s}
+
+
 def _parse_fill_spec(raw, disc):
     """Parse --fill '<target>=<text>' where <target> is #N (discovered index), X,Y (relative), or label."""
     if "=" not in str(raw):
@@ -667,7 +727,8 @@ def _parse_fill_spec(raw, disc):
             item["tap_rel"] = match["rel"]
         return item
     if "," in lhs:
-        parts = [p.strip() for p in lhs.split(",")]
+        coord_lhs = lhs[4:].strip() if lhs.lower().startswith("rel:") else lhs
+        parts = [p.strip() for p in coord_lhs.split(",")]
         if len(parts) == 2:
             try:
                 rx, ry = float(parts[0]), float(parts[1])
@@ -703,9 +764,10 @@ def cmd_state(args):
         for idx, st in enumerate(states, 1):
             rel_txt = f" rel={st['tap_rel']}" if st.get("tap_rel") else ""
             sc_txt = f" scroll_before={st['scroll_before']}" if st.get("scroll_before") else ""
+            pt_txt = f" pre_tap={len(st['pre_tap'])}" if st.get("pre_tap") else ""
             fl_txt = f" fill={len(st['fill'])}" if st.get("fill") else ""
             kb_txt = " hide_kb" if st.get("hide_keyboard") else ""
-            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}{sc_txt}{fl_txt}{kb_txt}  reset={st.get('reset', 'back')}")
+            print(f"  {idx}. {st['name']}  [{st.get('tap_type', 'label')}: {st.get('tap')}]{rel_txt}{sc_txt}{pt_txt}{fl_txt}{kb_txt}  reset={st.get('reset', 'back')}")
         return
 
     if action == "clear":
@@ -731,8 +793,9 @@ def cmd_state(args):
             die("state add requires <name> (e.g. `state add filter-sheet --pick 2`)")
         slug = _slugify(args.name)
         reset = (args.reset or "back").strip()
-        if reset not in ("back", "tap_again", "none") and not reset.startswith("tap:"):
-            die(f"invalid --reset '{reset}'; use back, tap_again, tap:<target>, or none")
+        is_back_n = reset.startswith("back:") and reset[5:].isdigit() and int(reset[5:]) >= 1
+        if reset not in ("back", "tap_again", "none") and not is_back_n and not reset.startswith("tap:"):
+            die(f"invalid --reset '{reset}'; use back, back:N, tap_again, tap:<target>, or none")
         wait_ms = int(args.wait_ms or 550)
         scroll_before = max(0, int(getattr(args, "scroll_before", 0) or 0))
 
@@ -763,6 +826,20 @@ def cmd_state(args):
         else:
             die("state add needs one of: --pick N, --tap \"Label\", --tap-id \"id\", or --tap-rel X,Y")
 
+        # 0-token safety guard for destructive-looking labels (Delete, Logout, Sign Out, etc.)
+        if _DESTRUCTIVE_LABEL_RE.search(str(tap_val or "")):
+            if reset in ("none", "tap_again"):
+                die(
+                    f"safety block: '{tap_val}' looks destructive; --reset '{reset}' is forbidden. "
+                    f"Only automate if it opens a safe confirmation dialog/sheet, and pass --reset back "
+                    f"(or --reset back:2 / --reset \"tap:Cancel\")."
+                )
+            print(
+                f"SAFETY NOTE: '{tap_val}' matched a destructive keyword — ensure it opens a confirmation "
+                f"dialog/sheet first (hillclimb will dismiss it via reset={reset} and never tap confirm).",
+                file=sys.stderr,
+            )
+
         entry = {
             "name": slug,
             "tap": tap_val,
@@ -772,8 +849,14 @@ def cmd_state(args):
         }
         if tap_rel is not None:
             entry["tap_rel"] = tap_rel
+        if _has_rtl_chars(tap_val) and "|" not in str(tap_val):
+            entry["rtl"] = True
         if scroll_before > 0:
             entry["scroll_before"] = scroll_before
+        raw_pre_taps = list(getattr(args, "pre_tap", None) or [])
+        if raw_pre_taps:
+            disc = load(os.path.join(root, "discovered.json"))
+            entry["pre_tap"] = [_parse_tap_spec(pt, disc) for pt in raw_pre_taps]
         raw_fills = list(getattr(args, "fill", None) or [])
         if raw_fills:
             disc = load(os.path.join(root, "discovered.json"))
@@ -800,40 +883,82 @@ def cmd_state(args):
     die(f"unknown state action '{action}'; use list, add, remove, or clear")
 
 
+RTL_LOCALES = frozenset({"ar", "he", "iw", "fa", "ur", "ps", "sd", "yi", "dv"})
+
+
+def _is_rtl_locale(locale_code):
+    """Return True when a BCP-47 locale code (e.g. 'ar', 'ar_EG') is right-to-left."""
+    if not locale_code:
+        return False
+    lang = re.split(r"[-_]", str(locale_code).strip().lower())[0]
+    return lang in RTL_LOCALES
+
+
+def _has_rtl_chars(text):
+    """Return True when text contains Arabic/Hebrew/Syriac RTL script characters."""
+    for ch in str(text or ""):
+        cp = ord(ch)
+        if (0x0590 <= cp <= 0x08FF) or (0xFB1D <= cp <= 0xFDFF) or (0xFE70 <= cp <= 0xFEFF):
+            return True
+    return False
+
+
 def _find_node_coords(items, tap_type, target):
-    """Find matching element center [x, y] from parsed uiautomator elements."""
-    needle = str(target or "").strip()
-    if not needle:
+    """Find matching element center [x, y] from parsed uiautomator elements.
+
+    Supports `|`-separated multi-locale aliases (e.g. "Save|حفظ").
+    """
+    raw = str(target or "").strip()
+    if not raw:
         return None
+    candidates = [c.strip() for c in raw.split("|") if c.strip()] or [raw]
+
     if tap_type == "id":
-        for e in items:
-            rid = e.get("resource_id") or ""
-            if rid == needle or rid.endswith("/" + needle):
-                return e["center"]
-    needle_low = needle.lower()
+        for needle in candidates:
+            for e in items:
+                rid = e.get("resource_id") or ""
+                if rid == needle or rid.endswith("/" + needle):
+                    return e["center"]
+
+    lows = [c.lower() for c in candidates]
     # Exact match on content-desc or text first
-    for e in items:
-        desc = (e.get("content-desc") or e.get("content_desc") or "").lower()
-        txt = (e.get("text") or "").lower()
-        if desc == needle_low or txt == needle_low:
-            return e["center"]
+    for needle_low in lows:
+        for e in items:
+            desc = (e.get("content-desc") or e.get("content_desc") or "").lower()
+            txt = (e.get("text") or "").lower()
+            if desc == needle_low or txt == needle_low:
+                return e["center"]
     # Substring fallback
-    for e in items:
-        desc = (e.get("content-desc") or e.get("content_desc") or "").lower()
-        txt = (e.get("text") or "").lower()
-        if needle_low in desc or needle_low in txt:
-            return e["center"]
+    for needle_low in lows:
+        for e in items:
+            desc = (e.get("content-desc") or e.get("content_desc") or "").lower()
+            txt = (e.get("text") or "").lower()
+            if needle_low in desc or needle_low in txt:
+                return e["center"]
     return None
 
 
-def _resolve_state_tap(state, target, w, h, xml_cache):
-    """Resolve pixel coordinates [x, y] to open an interactive state on device."""
+def _resolve_state_tap(state, target, w, h, xml_cache, current_locale=None):
+    """Resolve pixel coordinates [x, y] to open an interactive state on device.
+
+    Automatically mirrors `tap_rel` horizontally when `current_locale` has opposite
+    text directionality (LTR <-> RTL) from the state's registered direction (`rtl`).
+    """
     tap_type = state.get("tap_type", "label")
     tap_val = state.get("tap", "")
     tap_rel = state.get("tap_rel")
 
+    def _rel_px():
+        rx, ry = float(tap_rel[0]), float(tap_rel[1])
+        if current_locale is not None:
+            cur_rtl = _is_rtl_locale(current_locale)
+            st_rtl = bool(state.get("rtl", False))
+            if cur_rtl != st_rtl:
+                rx = round(1.0 - rx, 4)
+        return [int(rx * w), int(ry * h)]
+
     if tap_type == "rel" and tap_rel:
-        return [int(tap_rel[0] * w), int(tap_rel[1] * h)]
+        return _rel_px()
 
     if xml_cache[0] is None:
         xml_text = _adb_dump_ui_xml(target)
@@ -843,7 +968,7 @@ def _resolve_state_tap(state, target, w, h, xml_cache):
     if coords:
         return coords
     if tap_rel:
-        return [int(tap_rel[0] * w), int(tap_rel[1] * h)]
+        return _rel_px()
     return None
 
 
@@ -1063,33 +1188,86 @@ def _slow_drag_down(cx, y_bot, y_top, dur_ms, target):
     time.sleep(0.65)
 
 
-def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, h, base_fp, taken):
+def _wait_until_settled(target, min_wait=0.45, max_wait=2.5, interval=0.25):
+    """Wait until two consecutive screenshots have identical fingerprints (animations / async PDF done).
+
+    Returns the settled PNG bytes (0 extra tokens; avoids capturing mid-transition or blank async frames).
+    """
+    start = time.monotonic()
+    if min_wait > 0:
+        time.sleep(min_wait)
+    prev_bytes = _adb_screencap(target)
+    prev_fp = _content_fingerprint(prev_bytes)
+    deadline = start + max(min_wait, max_wait)
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        cur_bytes = _adb_screencap(target)
+        cur_fp = _content_fingerprint(cur_bytes)
+        if cur_fp == prev_fp:
+            return cur_bytes
+        prev_bytes, prev_fp = cur_bytes, cur_fp
+    return prev_bytes
+
+
+def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, h, base_fp, taken,
+                                current_locale=None):
     """Open each configured interactive state (BottomSheet, Dialog, inline widget), capture it, and reset.
 
-    Supports `scroll_before` (N swipes down before tapping, unwound after reset) for below-the-fold triggers.
+    Supports `scroll_before` (N swipes down before tapping, unwound after reset) for below-the-fold triggers,
+    RTL coordinate mirroring via `current_locale`, settle-frame detection, 1-retry open verification,
+    smart early-stop `back:N`, and an abort guard if reset fails to return to the base screen.
     """
     if not states:
         return
     top_xml_cache = [None]
     cx, y_bot, y_top = w // 2, int(h * 0.78), int(h * 0.20)
 
+    def _unwind_scroll(n):
+        for _ in range(n):
+            adb(["shell", "input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "400"], target)
+            time.sleep(0.45)
+
     for st in states:
         slug = _slugify(st.get("name"))
         scroll_before = max(0, int(st.get("scroll_before") or 0))
+        pre_taps = list(st.get("pre_tap") or [])
         if scroll_before > 0:
             for _ in range(scroll_before):
                 _slow_drag_down(cx, y_bot, y_top, 1000, target)
+
+        pre_failed = False
+        if pre_taps:
+            for p_idx, pt in enumerate(pre_taps):
+                pt_cache = top_xml_cache if (scroll_before == 0 and p_idx == 0) else [None]
+                pcoords = _resolve_state_tap(pt, target, w, h, pt_cache, current_locale=current_locale)
+                if not pcoords:
+                    print(f"WARNING: {state_key} state '{slug}': could not find pre_tap target '{pt.get('tap')}', skipping",
+                          file=sys.stderr)
+                    pre_failed = True
+                    break
+                adb(["shell", "input", "tap", str(pcoords[0]), str(pcoords[1])], target)
+                time.sleep(0.55)
+        if pre_failed:
+            _unwind_scroll(scroll_before)
+            continue
+
+        if scroll_before > 0 or pre_taps:
             local_cache = [None]
-            coords = _resolve_state_tap(st, target, w, h, local_cache)
+            coords = _resolve_state_tap(st, target, w, h, local_cache, current_locale=current_locale)
         else:
-            coords = _resolve_state_tap(st, target, w, h, top_xml_cache)
+            coords = _resolve_state_tap(st, target, w, h, top_xml_cache, current_locale=current_locale)
 
         if not coords:
             print(f"WARNING: {state_key} state '{slug}': could not find target '{st.get('tap')}', skipping",
                   file=sys.stderr)
-            for _ in range(scroll_before):
-                adb(["shell", "input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "400"], target)
-                time.sleep(0.45)
+            if pre_taps and base_fp:
+                # Dismiss any opened pre-tap sheet before continuing
+                for _ in range(len(pre_taps)):
+                    if _content_fingerprint(_adb_screencap(target)) == base_fp:
+                        break
+                    adb(["shell", "input", "keyevent", "4"], target)
+                    time.sleep(0.45)
+            _unwind_scroll(scroll_before)
             continue
 
         tx, ty = coords
@@ -1098,7 +1276,7 @@ def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, 
         if fill_steps:
             fill_cache = top_xml_cache if scroll_before == 0 else [None]
             for fstep in fill_steps:
-                fcoords = _resolve_state_tap(fstep, target, w, h, fill_cache)
+                fcoords = _resolve_state_tap(fstep, target, w, h, fill_cache, current_locale=current_locale)
                 if not fcoords:
                     print(f"WARNING: {state_key} state '{slug}': could not find fill target '{fstep.get('tap')}'",
                           file=sys.stderr)
@@ -1114,40 +1292,61 @@ def _capture_interactive_states(states, target, theme, state_key, theme_dir, w, 
                 time.sleep(0.40)
 
         adb(["shell", "input", "tap", str(tx), str(ty)], target)
-        time.sleep(wait_s)
+        st_bytes = _wait_until_settled(target, min_wait=wait_s, max_wait=max(2.0, wait_s + 1.5))
 
-        st_bytes = _adb_screencap(target)
+        # Verify the state actually opened (did not silently capture the base screen); retry once if unchanged
+        if base_fp and _content_fingerprint(st_bytes) == base_fp:
+            adb(["shell", "input", "tap", str(tx), str(ty)], target)
+            st_bytes = _wait_until_settled(target, min_wait=wait_s, max_wait=max(2.0, wait_s + 1.5))
+            if _content_fingerprint(st_bytes) == base_fp:
+                print(
+                    f"WARNING: {state_key} state '{slug}': screen unchanged after tap (retry failed), skipping",
+                    file=sys.stderr,
+                )
+                _unwind_scroll(scroll_before)
+                continue
+
         spath = os.path.join(theme_dir, f"state-{slug}.png")
         with open(spath, "wb") as fh:
             fh.write(st_bytes)
         taken.append((spath, theme, f"state-{slug}", target))
         print(f"captured {spath} (state '{slug}')")
 
-        # Reset UI back to base screen
+        # Reset UI back to base screen (smart early stop for back:N prevents over-popping)
         reset = (st.get("reset") or "back").strip()
         if reset == "back":
             adb(["shell", "input", "keyevent", "4"], target)
             time.sleep(0.45)
+        elif reset.startswith("back:") and reset[5:].isdigit():
+            for _ in range(int(reset[5:])):
+                adb(["shell", "input", "keyevent", "4"], target)
+                time.sleep(0.45)
+                if base_fp and _content_fingerprint(_adb_screencap(target)) == base_fp:
+                    break
         elif reset == "tap_again":
             adb(["shell", "input", "tap", str(tx), str(ty)], target)
             time.sleep(0.45)
         elif reset.startswith("tap:"):
             r_target = reset[4:].strip()
             r_xml = [None]
-            r_coords = _resolve_state_tap({"tap_type": "label", "tap": r_target}, target, w, h, r_xml)
+            r_coords = _resolve_state_tap(
+                {"tap_type": "label", "tap": r_target}, target, w, h, r_xml, current_locale=current_locale
+            )
             if r_coords:
                 adb(["shell", "input", "tap", str(r_coords[0]), str(r_coords[1])], target)
                 time.sleep(0.45)
 
-        for _ in range(scroll_before):
-            adb(["shell", "input", "swipe", str(cx), str(y_top), str(cx), str(y_bot), "400"], target)
-            time.sleep(0.45)
+        _unwind_scroll(scroll_before)
 
         if base_fp and reset != "none":
-            after_fp = _content_fingerprint(_adb_screencap(target))
-            if after_fp != base_fp:
-                print(f"WARNING: {state_key} state '{slug}': screen did not return to base after reset={reset}",
-                      file=sys.stderr)
+            after_bytes = _wait_until_settled(target, min_wait=0.25, max_wait=1.2)
+            if _content_fingerprint(after_bytes) != base_fp:
+                print(
+                    f"WARNING: {state_key} state '{slug}': screen did not return to base after reset={reset}; "
+                    f"aborting remaining states for {state_key} to avoid wrong-screen captures",
+                    file=sys.stderr,
+                )
+                break
 
 
 def _warn_scroll_cap(root, state_key, effective_steps, last_step):
@@ -1247,8 +1446,17 @@ def _switch_app_theme(target, theme, vm_base=None):
     return "uimode"
 
 
+def _switch_app_locale(target, locale_code, vm_base=None):
+    """Switch app locale in-app via `ext.hillclimb.setLocale` (0 tokens). Returns 'vm-extension' or None."""
+    if vm_base and _vm_service_call_extension(vm_base, "ext.hillclimb.setLocale", {"code": locale_code}):
+        time.sleep(0.45)
+        return "vm-extension"
+    return None
+
+
 def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
-                        use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None):
+                        use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None,
+                        current_locale=None):
     states = list(states or [])
     need_size = (scroll_mode == "auto") or (scroll_steps > 0) or resume or bool(states)
     w, h = _adb_size(target) if need_size else (1080, 2400)
@@ -1322,7 +1530,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
             else:
                 t_cx, t_y_bot, t_y_top, t_dur = t_cx_def, t_y_bot_def, t_y_top_def, dur
                 start_step = 0
-                prev_bytes = _adb_screencap(target)
+                prev_bytes = _wait_until_settled(target, min_wait=0.35, max_wait=2.5)
                 prev_fp = _content_fingerprint(prev_bytes)
                 base_fp = prev_fp
                 path = os.path.join(theme_dir, "screen.png")
@@ -1371,7 +1579,10 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
                 time.sleep(0.45)
 
             if not resume and states:
-                _capture_interactive_states(states, target, theme, state_key, theme_dir, w, h, base_fp, taken)
+                _capture_interactive_states(
+                    states, target, theme, state_key, theme_dir, w, h, base_fp, taken,
+                    current_locale=current_locale,
+                )
             continue
 
         # Exact pixel-aligned non-overlapping capture (Pillow)
@@ -1410,7 +1621,7 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
         else:
             t_cx, t_y_bot, t_y_top, t_dur = t_cx_def, t_y_bot_def, t_y_top_def, dur
             start_step = 0
-            first_bytes = _adb_screencap(target)
+            first_bytes = _wait_until_settled(target, min_wait=0.35, max_wait=2.5)
             prev_fp = _content_fingerprint(first_bytes)
             base_fp = prev_fp
             prev_im = Image.open(io.BytesIO(first_bytes)).convert("RGB")
@@ -1562,7 +1773,10 @@ def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, sc
             time.sleep(0.45)
 
         if not resume and states:
-            _capture_interactive_states(states, target, theme, state_key, theme_dir, im_w, im_h, base_fp, taken)
+            _capture_interactive_states(
+                states, target, theme, state_key, theme_dir, im_w, im_h, base_fp, taken,
+                current_locale=current_locale,
+            )
 
     if used_vm_theme and vm_base:
         _vm_service_call_extension(vm_base, "ext.hillclimb.setTheme", {"mode": "light"})
@@ -1637,6 +1851,7 @@ def cmd_shots(args):
 
     cfg = config_for(root) if os.path.exists(os.path.join(root, "config.json")) else {}
     themes = parse_themes(getattr(args, "themes", None), cfg)
+    locales = parse_locales(getattr(args, "locales", None), cfg)
     states = cfg.get("states") or []
     out_dir = os.path.join(root, "shots", label)
     os.makedirs(out_dir, exist_ok=True)
@@ -1662,48 +1877,78 @@ def cmd_shots(args):
              for img in existing_manifest.get("images", [])]
     stitched_files = []
 
+    capture_prefixes = []
     for dev in targets:
-        dev_prefix = ("emu" if dev.startswith("emulator-") else "device") if len(targets) > 1 else ""
-        if len(targets) > 1 and dev_prefix == "emu" and sum(1 for d in targets if d.startswith("emulator-")) > 1:
-            dev_prefix = dev.replace(":", "_")
-        elif len(targets) > 1 and dev_prefix == "device" and sum(1 for d in targets if not d.startswith("emulator-")) > 1:
-            dev_prefix = dev.replace(":", "_")
-        _capture_for_device(
-            root, label, dev, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
-            use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=states,
-        )
+        base_prefix = ("emu" if dev.startswith("emulator-") else "device") if len(targets) > 1 else ""
+        if len(targets) > 1 and base_prefix == "emu" and sum(1 for d in targets if d.startswith("emulator-")) > 1:
+            base_prefix = dev.replace(":", "_")
+        elif len(targets) > 1 and base_prefix == "device" and sum(1 for d in targets if not d.startswith("emulator-")) > 1:
+            base_prefix = dev.replace(":", "_")
+
+        if locales:
+            vm_base, vm_port = _discover_vm_service(dev)
+            switched_any = False
+            for loc in locales:
+                if _switch_app_locale(dev, loc, vm_base=vm_base) == "vm-extension":
+                    switched_any = True
+                    loc_prefix = f"{base_prefix}-{loc}" if base_prefix else loc
+                    print(f"{loc_prefix}: switched locale in-app via ext.hillclimb.setLocale ({loc})")
+                    capture_prefixes.append((dev, loc_prefix))
+                    _capture_for_device(
+                        root, label, dev, loc_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
+                        use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=states,
+                        current_locale=loc,
+                    )
+                else:
+                    print(
+                        f"WARNING: locale '{loc}' skipped — `ext.hillclimb.setLocale` not registered in running app "
+                        f"(register it in kDebugMode to capture multi-locale screenshots automatically).",
+                        file=sys.stderr,
+                    )
+                    if not switched_any:
+                        # Fall back once to capturing the current app locale so capture never fails
+                        capture_prefixes.append((dev, base_prefix))
+                        _capture_for_device(
+                            root, label, dev, base_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
+                            use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=states,
+                        )
+                    break
+            if switched_any and vm_base:
+                _vm_service_call_extension(vm_base, "ext.hillclimb.setLocale", {"code": locales[0]})
+            _cleanup_vm_forward(vm_port, dev)
+        else:
+            capture_prefixes.append((dev, base_prefix))
+            _capture_for_device(
+                root, label, dev, base_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
+                use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=states,
+            )
 
     # 0-token fake-dark-mode detection: if app ignores system uimode, drop duplicate dark captures
     if "light" in themes and "dark" in themes and not getattr(args, "keep_duplicate_dark", False):
         keep_taken = []
-        dup_prefixes = set()
-        for dev in targets:
-            dev_prefix = ("emu" if dev.startswith("emulator-") else "device") if len(targets) > 1 else ""
-            if len(targets) > 1 and dev_prefix == "emu" and sum(1 for d in targets if d.startswith("emulator-")) > 1:
-                dev_prefix = dev.replace(":", "_")
-            elif len(targets) > 1 and dev_prefix == "device" and sum(1 for d in targets if not d.startswith("emulator-")) > 1:
-                dev_prefix = dev.replace(":", "_")
+        dup_dirs = set()
+        for dev, dev_prefix in capture_prefixes:
             l_base = os.path.join(out_dir, dev_prefix, "light", "screen.png") if dev_prefix else os.path.join(out_dir, "light", "screen.png")
             d_base = os.path.join(out_dir, dev_prefix, "dark", "screen.png") if dev_prefix else os.path.join(out_dir, "dark", "screen.png")
             is_dup, sim = _detect_duplicate_dark_theme(l_base, d_base)
             if is_dup:
-                dup_prefixes.add(dev)
+                d_dir = os.path.dirname(d_base)
+                dup_dirs.add(os.path.normpath(d_dir))
                 print(
                     f"WARNING: dark theme did not change the app UI ({sim * 100:.1f}% identical to light) — "
                     f"app likely ignores system `uimode`. Dropping duplicate dark capture(s) to save reviewer tokens "
                     f"(register `ext.hillclimb.setTheme` in kDebugMode for in-app switching, or pass --keep-duplicate-dark).",
                     file=sys.stderr,
                 )
-                d_dir = os.path.dirname(d_base)
                 if os.path.isdir(d_dir):
                     shutil.rmtree(d_dir, ignore_errors=True)
-        if dup_prefixes:
+        if dup_dirs:
             for item in taken:
-                if item[1] == "dark" and item[3] in dup_prefixes:
+                if item[1] == "dark" and os.path.normpath(os.path.dirname(item[0])) in dup_dirs:
                     continue
                 keep_taken.append(item)
             taken = keep_taken
-            if len(dup_prefixes) == len(targets):
+            if len(dup_dirs) == len(capture_prefixes):
                 themes = [t for t in themes if t != "dark"]
 
     manifest = {
@@ -2286,7 +2531,7 @@ def cmd_start(args):
         if not (args.screen and args.criteria):
             die('first run needs --screen "..." and --criteria "a,b,c". After that they are remembered.')
         cmd_plan(argparse.Namespace(run_dir=root, screen=args.screen, criteria=args.criteria,
-                                    rounds=args.rounds, themes=args.themes))
+                                    rounds=args.rounds, themes=args.themes, locales=getattr(args, "locales", None)))
         print()
     label = str(label_hint or pick_label(root))
     is_final = label == "final"
@@ -2305,6 +2550,7 @@ def cmd_start(args):
         cmd_shots(argparse.Namespace(
             run_dir=root, label=label, both=args.both, emu=args.emu, device=args.device,
             scroll=args.scroll, resume=args.resume, stitch=args.stitch, themes=args.themes,
+            locales=getattr(args, "locales", None),
             keep_duplicate_dark=bool(getattr(args, "keep_duplicate_dark", False)),
         ))
     print()
@@ -2484,14 +2730,20 @@ def cmd_preflight(args):
 
     issues = []
     has_theme_hook = False
+    has_locale_hook = False
     dark_theme_app_files = []
+    localized_app_files = []
     for path in dart_files:
         with open(path, encoding="utf-8", errors="ignore") as fh:
             text = fh.read()
         if "ext.hillclimb.setTheme" in text:
             has_theme_hook = True
+        if "ext.hillclimb.setLocale" in text:
+            has_locale_hook = True
         if "MaterialApp(" in text and "darkTheme:" in text:
             dark_theme_app_files.append(path)
+        if "MaterialApp(" in text and ("supportedLocales:" in text or "localizationsDelegates:" in text):
+            localized_app_files.append(path)
         lines = text.splitlines()
         if "Scaffold(" in text and "SafeArea(" not in text:
             issues.append((path, 1, "missing-safearea", "Scaffold found without SafeArea; verify status/gesture bar insets."))
@@ -2518,6 +2770,12 @@ def cmd_preflight(args):
             dark_theme_app_files[0], 1, "missing-theme-hook",
             "MaterialApp defines `darkTheme:` without `ext.hillclimb.setTheme`; add a standalone "
             "kDebugMode extension file (never overwrite existing kDebugMode code) for instant in-app dark capture.",
+        ))
+    if localized_app_files and not has_locale_hook:
+        issues.append((
+            localized_app_files[0], 1, "missing-locale-hook",
+            "MaterialApp defines `supportedLocales:` without `ext.hillclimb.setLocale`; add it to the "
+            "standalone kDebugMode extension file to enable automatic `--locales en,ar` capture at 0 tokens.",
         ))
 
     if not issues:
@@ -3090,7 +3348,9 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("plan"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
-    s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes"); s.set_defaults(fn=cmd_plan)
+    s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes")
+    s.add_argument("--locales", help="optional comma-separated locales to switch via ext.hillclimb.setLocale (e.g. en,ar)")
+    s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("discover"); s.add_argument("run_dir")
     s.add_argument("--all", action="store_true", help="include status/navigation bar nodes")
@@ -3106,8 +3366,10 @@ def main():
     s.add_argument("--tap", help="label or text of the interactive widget")
     s.add_argument("--tap-id", help="Semantics identifier / resource-id")
     s.add_argument("--tap-rel", help="relative screen coordinates X,Y (0.0..1.0) for icon-only buttons")
-    s.add_argument("--reset", default="back", help="how to return to base screen: back | tap_again | tap:<label> | none")
+    s.add_argument("--reset", default="back", help="how to return to base screen: back | back:N | tap_again | tap:<label> | none")
     s.add_argument("--scroll-before", type=int, default=0, help="scroll down N swipes before tapping (for below-the-fold triggers)")
+    s.add_argument("--pre-tap", action="append", metavar="TARGET",
+                   help="tap a prerequisite widget before the main trigger (repeatable for nested sheets/dialogs/menus/drawers)")
     s.add_argument("--fill", action="append", metavar="TARGET=TEXT",
                    help="fill text into an input before tapping trigger (repeatable; TARGET is #N, label, or X,Y)")
     s.add_argument("--hide-keyboard", action="store_true",
@@ -3117,6 +3379,7 @@ def main():
 
     s = sub.add_parser("shots"); s.add_argument("run_dir"); s.add_argument("label")
     s.add_argument("--themes", help="comma-separated themes: light, dark, or light,dark")
+    s.add_argument("--locales", help="optional comma-separated locales via ext.hillclimb.setLocale (e.g. en,ar)")
     s.add_argument("--scroll", nargs="?", const="auto", default="auto",
                    help="scroll mode: auto (default, detects scrollable screens up to 5 pages), 0/off, or N pages")
     s.add_argument("--resume", action="store_true")
@@ -3146,6 +3409,7 @@ def main():
 
     s = sub.add_parser("start"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--label"); s.add_argument("--themes")
+    s.add_argument("--locales", help="optional comma-separated locales via ext.hillclimb.setLocale (e.g. en,ar)")
     s.add_argument("--no-compare", action="store_true"); s.add_argument("--golden", action="store_true")
     s.add_argument("--scroll", nargs="?", const="auto", default="auto",
                    help="scroll mode: auto (default, detects scrollable screens up to 5 pages), 0/off, or N pages")

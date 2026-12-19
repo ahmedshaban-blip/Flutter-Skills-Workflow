@@ -765,7 +765,7 @@ class M11InteractiveCaptureMock(Fixture):
             adb_calls.append(args_list)
             return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
-        caps = iter([sheet_img, base_img, sheet_img, base_img])
+        caps = iter([sheet_img, sheet_img, base_img, base_img, sheet_img, sheet_img, base_img, base_img])
         taken = []
 
         with mock.patch.object(hc, "adb", side_effect=fake_adb), \
@@ -1020,23 +1020,241 @@ class M13SmartCaptureGuards(Fixture):
         app_dir = os.path.join(self.tmp, "app_pkg")
         os.makedirs(app_dir, exist_ok=True)
         app_file = os.path.join(app_dir, "my_app.dart")
+        # Single-theme, single-language app -> passes silently with 0 hook warnings
+        with open(app_file, "w", encoding="utf-8") as fh:
+            fh.write("Widget build(c) => MaterialApp(debugShowCheckedModeBanner: false, theme: t1, home: h);\n")
+        buf0 = io.StringIO()
+        with redirect_stdout(buf0):
+            hc.cmd_preflight(hc.argparse.Namespace(target=app_dir, strict=False))
+        self.assertNotIn("missing-theme-hook", buf0.getvalue())
+        self.assertNotIn("missing-locale-hook", buf0.getvalue())
+
+        # App supporting both darkTheme and supportedLocales -> flags both hooks
         with open(app_file, "w", encoding="utf-8") as fh:
             fh.write(
                 "Widget build(c) => MaterialApp(debugShowCheckedModeBanner: false, "
-                "theme: t1, darkTheme: t2, home: h);\n"
+                "theme: t1, darkTheme: t2, supportedLocales: locs, home: h);\n"
             )
         buf = io.StringIO()
         with redirect_stdout(buf):
             hc.cmd_preflight(hc.argparse.Namespace(target=app_dir, strict=False))
         self.assertIn("missing-theme-hook", buf.getvalue())
+        self.assertIn("missing-locale-hook", buf.getvalue())
 
-        # Adding standalone additive debug file silences the warning
+        # Adding standalone additive debug file silences both warnings
         with open(os.path.join(app_dir, "hillclimb_debug_extensions.dart"), "w", encoding="utf-8") as fh:
-            fh.write("void reg() { registerExtension('ext.hillclimb.setTheme', (_, p) async => r); }\n")
+            fh.write(
+                "void reg() {\n"
+                "  registerExtension('ext.hillclimb.setTheme', (_, p) async => r);\n"
+                "  registerExtension('ext.hillclimb.setLocale', (_, p) async => r);\n"
+                "}\n"
+            )
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
             hc.cmd_preflight(hc.argparse.Namespace(target=app_dir, strict=False))
         self.assertNotIn("missing-theme-hook", buf2.getvalue())
+        self.assertNotIn("missing-locale-hook", buf2.getvalue())
+
+    def test_parse_locales_and_switch_app_locale(self):
+        self.assertEqual(hc.parse_locales("en, ar, EN"), ["en", "ar"])
+        self.assertEqual(hc.parse_locales(None, {"locales": ["ar", "en"]}), ["ar", "en"])
+        self.assertEqual(hc.parse_locales(None, {}), [])
+
+        with mock.patch.object(hc, "_vm_service_call_extension", return_value=True) as mock_vm, \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            res = hc._switch_app_locale("device-1", "ar", vm_base="http://127.0.0.1:9999/tok/")
+        self.assertEqual(res, "vm-extension")
+        mock_vm.assert_called_once_with("http://127.0.0.1:9999/tok/", "ext.hillclimb.setLocale", {"code": "ar"})
+
+        with mock.patch.object(hc, "_vm_service_call_extension", return_value=False):
+            res2 = hc._switch_app_locale("device-1", "ar", vm_base="http://127.0.0.1:9999/tok/")
+        self.assertIsNone(res2)
+
+    def test_pre_tap_nested_dialog_and_destructive_safety_guard(self):
+        hc.cmd_plan(hc.argparse.Namespace(
+            run_dir=self.run, screen="Home", criteria="clarity,layout", rounds=2, themes="light", locales=None,
+        ))
+        # Destructive label with --reset none must be blocked
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            hc.cmd_state(hc.argparse.Namespace(
+                run_dir=self.run, action="add", name="bad-delete", pick=None,
+                tap="Delete CV", tap_id=None, tap_rel=None, reset="none",
+                scroll_before=0, wait_ms=500, pre_tap=["More Options"], fill=None, hide_keyboard=False,
+            ))
+
+        # Destructive label with --reset back:2 is allowed and records pre_tap
+        with redirect_stdout(io.StringIO()):
+            hc.cmd_state(hc.argparse.Namespace(
+                run_dir=self.run, action="add", name="delete-cv-dialog", pick=None,
+                tap="Delete CV", tap_id=None, tap_rel=None, reset="back:2",
+                scroll_before=0, wait_ms=500, pre_tap=["More Options"], fill=None, hide_keyboard=False,
+            ))
+        cfg = hc.load(os.path.join(self.run, "config.json"))
+        self.assertEqual(len(cfg["states"]), 1)
+        self.assertEqual(cfg["states"][0]["pre_tap"][0]["tap"], "More Options")
+        self.assertEqual(cfg["states"][0]["reset"], "back:2")
+
+        # Verify runtime execution order: tap More Options -> tap Delete CV -> 2x BACK
+        xml_base = (
+            "<hierarchy><node class='android.widget.Button' content-desc='More Options' "
+            "clickable='true' enabled='true' bounds='[800,1500][960,1660]' /></hierarchy>"
+        )
+        xml_sheet = (
+            "<hierarchy><node class='android.widget.Button' content-desc='Delete CV' "
+            "clickable='true' enabled='true' bounds='[100,1900][500,2020]' /></hierarchy>"
+        )
+        xml_seq = iter([xml_base, xml_sheet])
+        adb_calls = []
+
+        def fake_adb(args, dev=None):
+            adb_calls.append(list(args))
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        theme_dir = os.path.join(self.run, "shots", "0", "light")
+        os.makedirs(theme_dir, exist_ok=True)
+        taken = []
+        with redirect_stdout(io.StringIO()), \
+             mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_dump_ui_xml", side_effect=lambda dev=None: next(xml_seq)), \
+             mock.patch.object(hc, "_adb_screencap", return_value=png_bytes((20, 30, 40))), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc._capture_interactive_states(
+                cfg["states"], "device-1", "light", "light", theme_dir, 1080, 2340, None, taken,
+            )
+
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(adb_calls[0], ["shell", "input", "tap", "880", "1580"])
+        self.assertEqual(adb_calls[1], ["shell", "input", "tap", "300", "1960"])
+        self.assertEqual(adb_calls.count(["shell", "input", "keyevent", "4"]), 2)
+
+
+class M14CaptureReliabilityFixes(Fixture):
+    def test_rtl_coordinate_mirroring_and_multi_locale_pipe_labels(self):
+        # Multi-locale `|` label matching in EN and AR
+        items_ar = [
+            {"content_desc": "حفظ", "text": "", "center": [950, 2100], "resource_id": ""},
+        ]
+        items_en = [
+            {"content_desc": "Save", "text": "", "center": [130, 2100], "resource_id": ""},
+        ]
+        self.assertEqual(hc._find_node_coords(items_ar, "label", "Save|حفظ"), [950, 2100])
+        self.assertEqual(hc._find_node_coords(items_en, "label", "Save|حفظ"), [130, 2100])
+
+        # LTR-registered rel coordinate mirrors X in RTL ('ar') and stays unchanged in LTR ('en')
+        st_ltr = {"tap_type": "rel", "tap": "0.9,0.1", "tap_rel": [0.9, 0.1]}
+        self.assertEqual(hc._resolve_state_tap(st_ltr, "dev", 1000, 2000, [None], current_locale="en"), [900, 200])
+        self.assertEqual(hc._resolve_state_tap(st_ltr, "dev", 1000, 2000, [None], current_locale="ar"), [100, 200])
+
+        # RTL-registered rel coordinate mirrors X in LTR ('en') and stays unchanged in RTL ('ar')
+        st_rtl = {"tap_type": "rel", "tap": "0.1,0.1", "tap_rel": [0.1, 0.1], "rtl": True}
+        self.assertEqual(hc._resolve_state_tap(st_rtl, "dev", 1000, 2000, [None], current_locale="ar"), [100, 200])
+        self.assertEqual(hc._resolve_state_tap(st_rtl, "dev", 1000, 2000, [None], current_locale="en"), [900, 200])
+
+    def test_parse_tap_and_fill_spec_strip_rel_prefix(self):
+        pt = hc._parse_tap_spec("rel:0.8981,0.0962", None)
+        self.assertEqual(pt["tap_type"], "rel")
+        self.assertEqual(pt["tap_rel"], [0.8981, 0.0962])
+
+        fl = hc._parse_fill_spec("rel:0.5,0.4=Ahmed Test", None)
+        self.assertEqual(fl["tap_type"], "rel")
+        self.assertEqual(fl["tap_rel"], [0.5, 0.4])
+        self.assertEqual(fl["text"], "Ahmed Test")
+
+    def test_wait_until_settled_stops_when_two_frames_match(self):
+        frame_anim1 = png_bytes((10, 10, 10))
+        frame_anim2 = png_bytes((20, 20, 20))
+        frame_final = png_bytes((30, 30, 30))
+        seq = iter([frame_anim1, frame_anim2, frame_final, frame_final])
+        with mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(seq)), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            settled = hc._wait_until_settled("dev", min_wait=0.0, max_wait=5.0, interval=0.01)
+        self.assertEqual(settled, frame_final)
+
+    def test_back_n_stops_early_when_base_fingerprint_matches(self):
+        base_png = png_bytes((10, 10, 10))
+        dialog_png = png_bytes((90, 20, 20))
+        base_fp = hc._content_fingerprint(base_png)
+
+        # Open dialog (2 identical settled frames), then after 1st BACK already back at base_png
+        cap_seq = iter([dialog_png, dialog_png, base_png, base_png, base_png])
+        adb_calls = []
+
+        def fake_adb(args, dev=None):
+            adb_calls.append(list(args))
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        theme_dir = os.path.join(self.run, "shots", "0", "light")
+        os.makedirs(theme_dir, exist_ok=True)
+        taken = []
+        states = [{"name": "delete-dialog", "tap_type": "rel", "tap": "0.5,0.5", "tap_rel": [0.5, 0.5], "reset": "back:2"}]
+        with redirect_stdout(io.StringIO()), \
+             mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(cap_seq)), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc._capture_interactive_states(states, "dev", "light", "light", theme_dir, 1080, 2340, base_fp, taken)
+
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(adb_calls.count(["shell", "input", "keyevent", "4"]), 1)
+
+    def test_state_unchanged_retries_once_and_skips_fake_capture(self):
+        base_png = png_bytes((10, 10, 10))
+        base_fp = hc._content_fingerprint(base_png)
+        adb_calls = []
+
+        def fake_adb(args, dev=None):
+            adb_calls.append(list(args))
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        theme_dir = os.path.join(self.run, "shots", "0", "light")
+        os.makedirs(theme_dir, exist_ok=True)
+        taken = []
+        states = [{"name": "stuck-sheet", "tap_type": "rel", "tap": "0.5,0.5", "tap_rel": [0.5, 0.5], "reset": "back"}]
+        err_buf = io.StringIO()
+        with redirect_stdout(io.StringIO()), \
+             mock.patch.object(hc.sys, "stderr", err_buf), \
+             mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_screencap", return_value=base_png), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc._capture_interactive_states(states, "dev", "light", "light", theme_dir, 1080, 2340, base_fp, taken)
+
+        # Must retry tap once (2 taps total) and skip saving fake base screenshot
+        self.assertEqual(adb_calls.count(["shell", "input", "tap", "540", "1170"]), 2)
+        self.assertEqual(len(taken), 0)
+        self.assertIn("screen unchanged after tap", err_buf.getvalue())
+
+    def test_abort_remaining_states_when_reset_fails_to_return_to_base(self):
+        base_png = png_bytes((10, 10, 10))
+        sheet_png = png_bytes((50, 50, 50))
+        wrong_screen_png = png_bytes((120, 40, 80))
+        base_fp = hc._content_fingerprint(base_png)
+
+        # State 1 opens (sheet_png x2), then after reset lands on wrong_screen_png x2 -> must abort before State 2!
+        cap_seq = iter([sheet_png, sheet_png, wrong_screen_png, wrong_screen_png])
+        adb_calls = []
+
+        def fake_adb(args, dev=None):
+            adb_calls.append(list(args))
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        theme_dir = os.path.join(self.run, "shots", "0", "light")
+        os.makedirs(theme_dir, exist_ok=True)
+        taken = []
+        states = [
+            {"name": "first-sheet", "tap_type": "rel", "tap": "0.2,0.2", "tap_rel": [0.2, 0.2], "reset": "back"},
+            {"name": "second-sheet", "tap_type": "rel", "tap": "0.8,0.8", "tap_rel": [0.8, 0.8], "reset": "back"},
+        ]
+        err_buf = io.StringIO()
+        with redirect_stdout(io.StringIO()), \
+             mock.patch.object(hc.sys, "stderr", err_buf), \
+             mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(cap_seq)), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc._capture_interactive_states(states, "dev", "light", "light", theme_dir, 1080, 2340, base_fp, taken)
+
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(taken[0][2], "state-first-sheet")
+        self.assertNotIn(["shell", "input", "tap", "864", "1872"], adb_calls)
+        self.assertIn("aborting remaining states", err_buf.getvalue())
 
 
 # ---------- entry point ----------
