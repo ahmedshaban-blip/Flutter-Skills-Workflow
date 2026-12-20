@@ -32,6 +32,9 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -343,6 +346,14 @@ def cmd_plan(args):
     cfg_path = os.path.join(root, "config.json")
     themes = parse_themes(getattr(args, "themes", None))
     locales = parse_locales(getattr(args, "locales", None))
+    reviewer_mode = getattr(args, "reviewer_mode", None)
+    subagent_model = getattr(args, "subagent_model", None)
+    return_mode = getattr(args, "return_mode", None)
+    reload_method = getattr(args, "reload_method", None)
+    vm_service_uri = getattr(args, "vm_service_uri", None)
+    route = getattr(args, "route", None)
+    base_tab = getattr(args, "base_tab", None)
+
     if os.path.exists(cfg_path):
         cfg = load(cfg_path)
         changed = False
@@ -352,11 +363,35 @@ def cmd_plan(args):
         if getattr(args, "locales", None):
             cfg["locales"] = locales
             changed = True
+        if reviewer_mode:
+            cfg["reviewer_mode"] = reviewer_mode
+            changed = True
+        if subagent_model is not None:
+            cfg["subagent_model"] = subagent_model
+            changed = True
+        if return_mode:
+            cfg["return_mode"] = return_mode
+            changed = True
+        if reload_method:
+            cfg["reload_method"] = reload_method
+            changed = True
+        if vm_service_uri is not None:
+            cfg["vm_service_uri"] = vm_service_uri.strip()
+            changed = True
+        if route is not None:
+            cfg["route"] = route
+            changed = True
+        if base_tab is not None:
+            cfg["base_tab"] = base_tab
+            changed = True
         if changed:
             dump(cfg_path, cfg)
         print(f"run already planned: {root}")
     else:
         criteria = [c.strip() for c in (args.criteria or "").split(",") if c.strip()]
+        eff_reviewer = reviewer_mode or "manual"
+        eff_return = return_mode or "manual"
+        eff_reload = reload_method or "manual"
         cfg = {
             "screen": args.screen or "main screen",
             "criteria": criteria,
@@ -364,9 +399,21 @@ def cmd_plan(args):
             "themes": themes,
             "locales": locales,
             "states": [],
+            "nav_steps": [],
             "settled": [],
+            "reviewer_mode": eff_reviewer,
+            "subagent_model": subagent_model or ("pro" if eff_reviewer == "subagent" else ""),
+            "return_mode": eff_return,
+            "reload_method": eff_reload,
+            "vm_service_uri": (vm_service_uri or "").strip(),
+            "route": route or "",
+            "base_tab": base_tab or "",
             "created": now(),
-            "reviewer": "external vision pass, fresh chat, one per round",
+            "reviewer": (
+                f"isolated subagent ({subagent_model or 'pro'}), fresh session, images + prompt only"
+                if eff_reviewer == "subagent"
+                else "external vision pass, fresh chat, one per round"
+            ),
         }
         dump(cfg_path, cfg)
     os.makedirs(os.path.join(root, "shots"), exist_ok=True)
@@ -375,7 +422,17 @@ def cmd_plan(args):
     print(f"themes   : {', '.join(cfg.get('themes', DEFAULT_THEMES))}")
     if cfg.get("locales"):
         print(f"locales  : {', '.join(cfg['locales'])}")
+    rm = cfg.get("reviewer_mode") or "manual"
+    sm = cfg.get("subagent_model") or ""
+    print(f"reviewer : {rm}" + (f" (model: {sm})" if rm == "subagent" and sm else ""))
+    rel = cfg.get("reload_method") or "manual"
+    uri = cfg.get("vm_service_uri") or ""
+    print(f"reload   : {rel}" + (f" ({uri})" if rel == "dds" and uri else ""))
+    ret = cfg.get("return_mode") or "manual"
+    print(f"return   : {ret}" + (f" (route: {cfg['route']})" if cfg.get("route") else ""))
     print(f"states   : {len(cfg.get('states') or [])} interactive state(s)")
+    if cfg.get("nav_steps"):
+        print(f"nav_steps: {len(cfg['nav_steps'])} step(s)")
     print(f"budget   : {cfg['rounds']} rounds")
     print(f"shots go : {os.path.join(root, 'shots')}/<label>/<theme>/")
 
@@ -1454,6 +1511,481 @@ def _switch_app_locale(target, locale_code, vm_base=None):
     return None
 
 
+def _normalize_vm_service_http(uri):
+    """Normalize a Dart VM Service / DDS URI (ws:// or http://) into an HTTP base ending with '/'."""
+    if not uri:
+        return ""
+    u = uri.strip()
+    if u.startswith("ws://"):
+        u = "http://" + u[5:]
+    elif u.startswith("wss://"):
+        u = "https://" + u[6:]
+    if u.endswith("/ws"):
+        u = u[:-3]
+    elif u.endswith("/ws/"):
+        u = u[:-4]
+    if not u.endswith("/"):
+        u += "/"
+    return u
+
+
+def _vm_service_ws_call_service(http_base, service_name, params=None, timeout=15.0):
+    """Discover a registered DDS/VM Service alias and invoke it over WebSocket JSON-RPC.
+
+    Returns (ok: bool, detail: str). Falls back cleanly if the socket closes or no alias exists.
+    """
+    if not http_base or not service_name:
+        return False, "invalid service target"
+    parsed = urllib.parse.urlparse(http_base)
+    host = parsed.hostname
+    if not host:
+        return False, "invalid VM Service URI"
+    is_tls = parsed.scheme == "https"
+    port = parsed.port or (443 if is_tls else 80)
+    ws_path = parsed.path.rstrip("/") + "/ws"
+
+    raw_sock = None
+    sock = None
+    try:
+        raw_sock = socket.create_connection((host, port), timeout=min(timeout, 5.0))
+        sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if is_tls else raw_sock
+        sock.settimeout(min(timeout, 5.0))
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {ws_path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(handshake.encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return False, "websocket closed during handshake"
+            buf += chunk
+        header, buf = buf.split(b"\r\n\r\n", 1)
+        if b"101" not in header.split(b"\r\n", 1)[0]:
+            return False, "websocket upgrade rejected"
+
+        def send_text(payload):
+            data = json.dumps(payload).encode("utf-8")
+            mask = os.urandom(4)
+            frame = bytearray([0x81])
+            n = len(data)
+            if n < 126:
+                frame.append(0x80 | n)
+            elif n < 65536:
+                frame.append(0x80 | 126)
+                frame.extend(struct.pack("!H", n))
+            else:
+                frame.append(0x80 | 127)
+                frame.extend(struct.pack("!Q", n))
+            frame.extend(mask)
+            frame.extend(bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+            sock.sendall(frame)
+
+        def read_exact(k):
+            nonlocal buf
+            while len(buf) < k:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("websocket closed")
+                buf += chunk
+            out, buf = buf[:k], buf[k:]
+            return out
+
+        def read_frame():
+            b1, b2 = read_exact(2)
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", read_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", read_exact(8))[0]
+            mask = read_exact(4) if masked else None
+            payload = read_exact(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            return opcode, payload
+
+        send_text({"jsonrpc": "2.0", "id": 1, "method": "streamListen", "params": {"streamId": "Service"}})
+
+        methods = []
+        discover_deadline = time.monotonic() + min(timeout, 2.0)
+        got_ack = False
+        while time.monotonic() < discover_deadline:
+            rem = max(0.05, discover_deadline - time.monotonic())
+            sock.settimeout(min(0.4 if got_ack else rem, rem))
+            try:
+                opcode, payload = read_frame()
+            except (socket.timeout, TimeoutError, EOFError):
+                break
+            if opcode == 0x8:
+                break
+            if opcode != 0x1:
+                continue
+            try:
+                msg = json.loads(payload.decode("utf-8", errors="ignore"))
+            except ValueError:
+                continue
+            if msg.get("id") == 1:
+                got_ack = True
+                continue
+            if msg.get("method") == "streamNotify":
+                ev = (msg.get("params") or {}).get("event") or {}
+                if ev.get("kind") == "ServiceRegistered" and ev.get("service") == service_name:
+                    m = ev.get("method")
+                    if m and m not in methods:
+                        methods.append(m)
+
+        if not methods:
+            return False, f"no '{service_name}' service registered on WebSocket"
+
+        last_err = f"'{service_name}' failed on WebSocket"
+        req_id = 100
+        for method in methods:
+            req_id += 1
+            send_text({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
+            call_deadline = time.monotonic() + timeout
+            while time.monotonic() < call_deadline:
+                sock.settimeout(max(0.1, call_deadline - time.monotonic()))
+                try:
+                    opcode, payload = read_frame()
+                except (socket.timeout, TimeoutError, EOFError) as e:
+                    last_err = str(e)
+                    break
+                if opcode == 0x8:
+                    return False, last_err
+                if opcode != 0x1:
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8", errors="ignore"))
+                except ValueError:
+                    continue
+                if msg.get("id") == req_id:
+                    if "error" not in msg:
+                        return True, method
+                    err_obj = msg.get("error") or {}
+                    last_err = err_obj.get("message") or str(err_obj)
+                    break
+        return False, last_err
+    except Exception as e:
+        return False, str(e)
+    finally:
+        for obj in (sock, raw_sock):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+
+
+def _dds_reload_sources(uri, restart=False, timeout=15.0):
+    """Trigger real host-side Flutter recompile + Hot Reload/Restart via Flutter Tooling / DDS URI.
+
+    Discovers the actual registered service alias (e.g. s1.reloadSources / s3.reloadSources) over
+    WebSocket and invokes it via JSON-RPC, falling back to HTTP GET candidates if needed.
+    """
+    http_base = _normalize_vm_service_http(uri)
+    if not http_base:
+        return False, "no --vm-service-uri configured"
+    try:
+        req = urllib.request.Request(f"{http_base}getVM", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            vm_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        isolates = (vm_data.get("result") or {}).get("isolates") or []
+        if not isolates:
+            return False, "no running isolates reported by VM Service"
+        main_iso = next(
+            (i for i in isolates if "main" in (i.get("name") or "").lower()),
+            isolates[0],
+        )
+        isolate_id = main_iso.get("id")
+        if not isolate_id:
+            return False, "missing isolateId from getVM"
+
+        target_service = "hotRestart" if restart else "reloadSources"
+        ws_ok, ws_detail = _vm_service_ws_call_service(
+            http_base,
+            target_service,
+            params={"isolateId": isolate_id},
+            timeout=timeout,
+        )
+        if ws_ok:
+            return True, ws_detail
+
+        fallbacks = (
+            ["s0.hotRestart", "hotRestart", "ext.hillclimb.hotRestart"]
+            if restart
+            else ["s0.reloadSources", "hotReload"]
+        )
+        last_err = ws_detail
+        for method in fallbacks:
+            qs = urllib.parse.urlencode({"isolateId": isolate_id})
+            url = f"{http_base}{method}?{qs}"
+            try:
+                r_req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(r_req, timeout=timeout) as resp:
+                    r_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if "error" not in r_data:
+                    return True, method
+                err_obj = r_data.get("error") or {}
+                last_err = err_obj.get("message") or str(err_obj)
+            except Exception as e:
+                last_err = str(e)
+        return False, last_err
+    except Exception as e:
+        return False, str(e)
+
+
+def _vm_service_reload_sources(http_base, timeout=6.0):
+    """Trigger Flutter Hot Reload via Dart VM Service `reloadSources` (0 tokens)."""
+    if not http_base:
+        return False
+    try:
+        req = urllib.request.Request(f"{http_base}getVM", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            vm_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        isolates = (vm_data.get("result") or {}).get("isolates") or []
+        if not isolates:
+            return False
+        isolate_id = isolates[0].get("id")
+        if not isolate_id:
+            return False
+        qs = urllib.parse.urlencode({"isolateId": isolate_id})
+        r_req = urllib.request.Request(f"{http_base}reloadSources?{qs}", method="GET")
+        with urllib.request.urlopen(r_req, timeout=timeout) as resp:
+            r_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if "error" in r_data:
+            return False
+        # Reassemble Flutter widget tree after reloading sources
+        _vm_service_call_extension(http_base, "ext.flutter.reassemble", {}, timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _vm_service_navigate(http_base, route="", tab=""):
+    """Navigate in-app via generic `ext.hillclimb.navigate` (0 tokens)."""
+    params = {}
+    if route:
+        params["route"] = route
+    if tab != "" and tab is not None:
+        params["tab"] = str(tab)
+    return bool(http_base and _vm_service_call_extension(http_base, "ext.hillclimb.navigate", params))
+
+
+def _vm_service_reset_view(http_base, route="", tab=""):
+    """Reset active view/tab/scroll in-app via generic `ext.hillclimb.resetView` (0 tokens)."""
+    params = {}
+    if route:
+        params["route"] = route
+    if tab != "" and tab is not None:
+        params["tab"] = str(tab)
+    return bool(http_base and _vm_service_call_extension(http_base, "ext.hillclimb.resetView", params))
+
+
+def _replay_nav_steps(target, steps, current_locale=None):
+    """Deterministically replay generic 0-token ADB nav_steps (tap, tap_rel, back, scroll, wait)."""
+    w, h = _adb_size(target)
+    for idx, step in enumerate(steps, 1):
+        kind = step.get("kind") or "tap"
+        wait_ms = int(step.get("wait_ms") or 600)
+        if kind == "back":
+            adb(["shell", "input", "keyevent", "4"], target)
+        elif kind == "wait":
+            pass
+        elif kind == "scroll_up":
+            adb(["shell", "input", "swipe", str(w // 2), str(int(h * 0.28)), str(w // 2), str(int(h * 0.82)), "350"], target)
+        elif kind == "scroll_down":
+            adb(["shell", "input", "swipe", str(w // 2), str(int(h * 0.78)), str(w // 2), str(int(h * 0.25)), "450"], target)
+        elif kind == "tap_rel" and step.get("rel"):
+            rx, ry = float(step["rel"][0]), float(step["rel"][1])
+            adb(["shell", "input", "tap", str(int(rx * w)), str(int(ry * h))], target)
+        elif kind == "tap" and step.get("label"):
+            xml_text, _ = _try_adb_dump_ui_xml(target)
+            items = _parse_uiautomator_xml(xml_text, w, h, include_chrome=True) if xml_text else []
+            coords = _find_node_coords(items, "label", step["label"])
+            if not coords:
+                print(f"nav step #{idx}: could not find '{step['label']}' in uiautomator XML", file=sys.stderr)
+                return False
+            adb(["shell", "input", "tap", str(coords[0]), str(coords[1])], target)
+        time.sleep(max(0.1, wait_ms / 1000.0))
+    return True
+
+
+def cmd_nav(args):
+    """Manage and execute 0-token generic return-to-screen navigation steps."""
+    root = args.run_dir
+    cfg_path = os.path.join(root, "config.json")
+    cfg = load(cfg_path)
+    if not cfg:
+        die(f"no config.json in {root}; run plan or start first")
+    steps = list(cfg.get("nav_steps") or [])
+    action = args.action
+
+    if action == "list":
+        print(f"return_mode: {cfg.get('return_mode') or 'manual'}")
+        if cfg.get("route"):
+            print(f"route      : {cfg['route']}")
+        if cfg.get("base_tab") != "" and cfg.get("base_tab") is not None:
+            print(f"base_tab   : {cfg['base_tab']}")
+        if not steps:
+            print("(no nav_steps registered)")
+            return
+        for i, st in enumerate(steps, 1):
+            desc = st.get("label") or (f"rel={st['rel']}" if st.get("rel") else st.get("kind"))
+            print(f"  {i}. [{st.get('kind')}] {desc}  wait={st.get('wait_ms', 600)}ms")
+        return
+
+    if action == "clear":
+        cfg["nav_steps"] = []
+        dump(cfg_path, cfg)
+        print("cleared all nav_steps")
+        return
+
+    if action == "remove":
+        if not args.index or not str(args.index).isdigit():
+            die("provide 1-based step index: hc nav remove 1")
+        idx = int(args.index) - 1
+        if idx < 0 or idx >= len(steps):
+            die(f"step #{idx + 1} out of range (1..{len(steps)})")
+        removed = steps.pop(idx)
+        cfg["nav_steps"] = steps
+        dump(cfg_path, cfg)
+        print(f"removed nav step #{idx + 1}: {removed}")
+        return
+
+    if action == "add":
+        wait_ms = int(getattr(args, "wait_ms", 600) or 600)
+        if getattr(args, "back", False):
+            step = {"kind": "back", "wait_ms": wait_ms}
+        elif getattr(args, "scroll_up", False):
+            step = {"kind": "scroll_up", "wait_ms": wait_ms}
+        elif getattr(args, "scroll_down", False):
+            step = {"kind": "scroll_down", "wait_ms": wait_ms}
+        elif getattr(args, "tap_rel", None):
+            parts = [p.strip() for p in args.tap_rel.split(",")]
+            if len(parts) != 2:
+                die("--tap-rel expects X,Y (e.g. 0.5,0.3)")
+            step = {"kind": "tap_rel", "rel": [float(parts[0]), float(parts[1])], "wait_ms": wait_ms}
+        elif getattr(args, "tap", None):
+            step = {"kind": "tap", "label": args.tap.strip(), "wait_ms": wait_ms}
+        else:
+            die("specify one of --tap, --tap-rel, --back, --scroll-up, --scroll-down")
+        steps.append(step)
+        cfg["nav_steps"] = steps
+        dump(cfg_path, cfg)
+        print(f"added nav step #{len(steps)}: {step}")
+        return
+
+    if action == "run":
+        mode = getattr(args, "return_mode", None) or cfg.get("return_mode") or "auto"
+        after_restart = bool(getattr(args, "after_restart", False))
+        route = cfg.get("route") or ""
+        base_tab = cfg.get("base_tab")
+        if mode == "manual":
+            print("return_mode=manual: return to the target screen manually before running `hc start`.")
+            return
+        target = _pick_single_device(args)
+        vm_base, vm_port = _discover_vm_service(target)
+        try:
+            if mode in ("hook", "auto"):
+                ok = (
+                    _vm_service_navigate(vm_base, route=route, tab=base_tab)
+                    if after_restart
+                    else _vm_service_reset_view(vm_base, route=route, tab=base_tab)
+                )
+                if ok:
+                    ext_used = "ext.hillclimb.navigate" if after_restart else "ext.hillclimb.resetView"
+                    time.sleep(0.5)
+                    print(f"returned to screen via {ext_used} (0 tokens)")
+                    return
+                if mode == "hook":
+                    die(
+                        f"return_mode=hook failed: {'ext.hillclimb.navigate' if after_restart else 'ext.hillclimb.resetView'} "
+                        "not registered or VM Service unavailable."
+                    )
+            if mode in ("nav-steps", "auto"):
+                if steps:
+                    ok = _replay_nav_steps(target, steps)
+                    if ok:
+                        print(f"returned to screen via {len(steps)} nav_steps (0 tokens)")
+                        return
+                    die("nav_steps replay failed; verify screen state or update steps with `hc nav list`")
+                elif not after_restart and base_tab:
+                    # Lightweight 0-token reset on Hot Reload when only base_tab label is known
+                    ok = _replay_nav_steps(target, [
+                        {"kind": "tap", "label": str(base_tab), "wait_ms": 400},
+                        {"kind": "scroll_up", "wait_ms": 300},
+                    ])
+                    if ok:
+                        print(f"reset to base_tab '{base_tab}' via uiautomator (0 tokens)")
+                        return
+            print("no hook or nav_steps available; return to the target screen manually.")
+        finally:
+            _cleanup_vm_forward(vm_port, target)
+
+
+def cmd_reload(args):
+    """Trigger Hot Reload / Hot Restart according to reload_method and optionally return to the screen."""
+    root = args.run_dir
+    cfg_path = os.path.join(root, "config.json")
+    cfg = load(cfg_path)
+    if not cfg:
+        die(f"no config.json in {root}; run plan or start first")
+    want_restart = bool(getattr(args, "restart", False))
+    method = getattr(args, "reload_method", None) or cfg.get("reload_method") or "manual"
+    uri_override = getattr(args, "vm_service_uri", None)
+    if uri_override:
+        cfg["vm_service_uri"] = uri_override.strip()
+        if not getattr(args, "reload_method", None) and method == "manual":
+            method = "dds"
+            cfg["reload_method"] = "dds"
+        dump(cfg_path, cfg)
+    vm_uri = cfg.get("vm_service_uri") or ""
+
+    if method == "flutter-run":
+        key = "R" if want_restart else "r"
+        action_name = "Hot Restart" if want_restart else "Hot Reload"
+        print(f"FLUTTER_RUN_RELOAD: send '{key}' ({action_name}) to the background `flutter run` stdin.")
+    elif method == "dds":
+        if not vm_uri:
+            die(
+                "reload_method=dds requires --vm-service-uri <URI> "
+                "(copy the VM Service URL from VS Code Debug Console)."
+            )
+        ok, detail = _dds_reload_sources(vm_uri, restart=want_restart)
+        if ok:
+            time.sleep(1.5 if want_restart else 0.7)
+            action_name = "Hot Restart" if want_restart else "Hot Reload"
+            print(f"triggered {action_name} + host recompile via DDS `{detail}` (0 tokens)")
+        else:
+            die(
+                f"DDS reload failed ({detail}). "
+                "If you restarted Run and Debug, pass the new Debug Console URL with --vm-service-uri."
+            )
+    else:
+        key = "R" if want_restart else "r"
+        action_name = "Hot Restart" if want_restart else "Hot Reload"
+        print(f"reload_method=manual: press '{key}' (or the {action_name} icon in your IDE) before `hc start`.")
+
+    if not getattr(args, "no_return", False):
+        cmd_nav(argparse.Namespace(
+            run_dir=root, action="run",
+            return_mode=getattr(args, "return_mode", None),
+            after_restart=want_restart,
+            emu=bool(getattr(args, "emu", False)),
+            device=bool(getattr(args, "device", False)),
+        ))
+
+
 def _capture_for_device(root, label, target, dev_prefix, themes, scroll_mode, scroll_steps, resume, want_stitch,
                         use_exact, out_dir, scroll_state, state_path, taken, stitched_files, states=None,
                         current_locale=None):
@@ -2521,6 +3053,34 @@ def _format_action(cmd):
     )
 
 
+def _format_subagent_action(root, label, is_compare, subagent_model):
+    prompt_file = os.path.join(rd(root, label), "prompt-compare.md" if is_compare else "prompt.md")
+    reply_file = os.path.join(rd(root, label), "subagent-compare-reply.json" if is_compare else "subagent-reply.json")
+    upload_dir = os.path.abspath(os.path.join(root, "upload", label))
+    finish_cmd = nxt(
+        "finish",
+        root,
+        f"{label} --compare {reply_file}" if is_compare else f"{label} {reply_file}",
+    )
+    lines = [
+        f"\n{_bold('--- SUBAGENT REVIEWER DISPATCH (isolated fresh session) ---')}",
+        f"  reviewer_mode  : subagent",
+        f"  subagent_model : {subagent_model or 'pro'}",
+        f"  prompt_file    : {prompt_file}",
+    ]
+    if is_compare:
+        lines.append(f"  folder_A       : {os.path.join(upload_dir, 'A')}")
+        lines.append(f"  folder_B       : {os.path.join(upload_dir, 'B')}")
+    else:
+        lines.append(f"  images_dir     : {upload_dir}")
+    lines.extend([
+        f"  save_reply_to  : {reply_file}",
+        "  isolation_rule : fresh subagent per pass; pass ONLY prompt_file + image paths (NO code, NO diff, NO round number, NO hints).",
+        f"  then           : {_bold(finish_cmd)}\n",
+    ])
+    return "\n".join(lines)
+
+
 def cmd_start(args):
     root = args.run_dir
     label_hint = getattr(args, "label", None)
@@ -2530,9 +3090,21 @@ def cmd_start(args):
     if not os.path.exists(os.path.join(root, "config.json")):
         if not (args.screen and args.criteria):
             die('first run needs --screen "..." and --criteria "a,b,c". After that they are remembered.')
-        cmd_plan(argparse.Namespace(run_dir=root, screen=args.screen, criteria=args.criteria,
-                                    rounds=args.rounds, themes=args.themes, locales=getattr(args, "locales", None)))
+        cmd_plan(argparse.Namespace(
+            run_dir=root, screen=args.screen, criteria=args.criteria,
+            rounds=args.rounds, themes=args.themes, locales=getattr(args, "locales", None),
+            reviewer_mode=getattr(args, "reviewer_mode", None),
+            subagent_model=getattr(args, "subagent_model", None),
+            return_mode=getattr(args, "return_mode", None),
+            reload_method=getattr(args, "reload_method", None),
+            vm_service_uri=getattr(args, "vm_service_uri", None),
+            route=getattr(args, "route", None),
+            base_tab=getattr(args, "base_tab", None),
+        ))
         print()
+    cfg = load(os.path.join(root, "config.json"), {})
+    eff_reviewer_mode = getattr(args, "reviewer_mode", None) or cfg.get("reviewer_mode") or "manual"
+    eff_subagent_model = getattr(args, "subagent_model", None) or cfg.get("subagent_model") or "pro"
     label = str(label_hint or pick_label(root))
     is_final = label == "final"
     is_baseline = label in ("0", "review")
@@ -2555,7 +3127,7 @@ def cmd_start(args):
         ))
     print()
 
-    no_clip = args.no_clip or bool(args.api)
+    no_clip = args.no_clip or bool(args.api) or (eff_reviewer_mode == "subagent")
     all_states = bool(getattr(args, "all_states", False))
     strict_delta = bool(getattr(args, "strict_delta", False))
 
@@ -2572,6 +3144,9 @@ def cmd_start(args):
         ))
         if args.api:
             _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True)
+            return
+        if eff_reviewer_mode == "subagent":
+            print(_format_subagent_action(root, label, True, eff_subagent_model))
             return
         print(_format_action(f"{nxt('finish', root, f'{label} --compare --clip')}"))
         return
@@ -2601,6 +3176,9 @@ def cmd_start(args):
         ))
         return
 
+    if eff_reviewer_mode == "subagent":
+        print(_format_subagent_action(root, label, False, eff_subagent_model))
+        return
     print(_format_action(f"{nxt('finish', root, f'{label} --clip')}"))
 
 
@@ -3350,6 +3928,16 @@ def main():
     s = sub.add_parser("plan"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes")
     s.add_argument("--locales", help="optional comma-separated locales to switch via ext.hillclimb.setLocale (e.g. en,ar)")
+    s.add_argument("--reviewer-mode", choices=["manual", "api", "subagent"],
+                   help="reviewer dispatch mode: manual (default), api, or isolated subagent")
+    s.add_argument("--subagent-model", help="model for isolated subagent reviewer (e.g. pro, flash, inherit)")
+    s.add_argument("--return-mode", choices=["manual", "hook", "nav-steps", "auto"],
+                   help="how to return to the target screen/tab after reload/restart (0 tokens)")
+    s.add_argument("--reload-method", choices=["flutter-run", "dds", "manual"],
+                   help="how to recompile & hot reload between rounds: flutter-run (background daemon), dds (VS Code Run & Debug URI), or manual")
+    s.add_argument("--vm-service-uri", help="Dart VM Service / DDS URI from IDE Debug Console (used with --reload-method dds)")
+    s.add_argument("--route", help="optional Flutter route name for ext.hillclimb.navigate (e.g. /checkout)")
+    s.add_argument("--base-tab", help="optional base tab index or label for ext.hillclimb.resetView / nav fallback")
     s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("discover"); s.add_argument("run_dir")
@@ -3425,6 +4013,16 @@ def main():
     s.add_argument("--strict", action="store_true", help="abort before capture while lint finds a suspect")
     s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="optional automated vision API call")
     s.add_argument("--api-model"); s.add_argument("--api-url")
+    s.add_argument("--reviewer-mode", choices=["manual", "api", "subagent"],
+                   help="override configured reviewer mode for this run")
+    s.add_argument("--subagent-model", help="override isolated subagent reviewer model (e.g. pro, flash)")
+    s.add_argument("--return-mode", choices=["manual", "hook", "nav-steps", "auto"],
+                   help="override configured return-to-screen mode")
+    s.add_argument("--reload-method", choices=["flutter-run", "dds", "manual"],
+                   help="override how to recompile & hot reload between rounds")
+    s.add_argument("--vm-service-uri", help="Dart VM Service / DDS URI from IDE Debug Console (used with --reload-method dds)")
+    s.add_argument("--route", help="optional Flutter route name for ext.hillclimb.navigate")
+    s.add_argument("--base-tab", help="optional base tab index or label for resetView")
     g = s.add_mutually_exclusive_group(); g.add_argument("--both", action="store_true")
     g.add_argument("--emu", action="store_true"); g.add_argument("--device", action="store_true")
     s.set_defaults(fn=cmd_start)
@@ -3440,6 +4038,29 @@ def main():
     s.add_argument("--api", choices=["gemini", "openai", "openrouter"])
     s.add_argument("--api-model"); s.add_argument("--api-url")
     s.set_defaults(fn=cmd_finish)
+
+    s = sub.add_parser("nav"); s.add_argument("run_dir")
+    s.add_argument("action", choices=["list", "add", "remove", "clear", "run"])
+    s.add_argument("index", nargs="?", help="1-based index for remove")
+    s.add_argument("--tap", help="Semantics/text label to tap (supports multi-locale '|' aliases)")
+    s.add_argument("--tap-rel", help="relative coordinates X,Y (0.0..1.0)")
+    s.add_argument("--back", action="store_true", help="press Android BACK")
+    s.add_argument("--scroll-up", action="store_true", help="swipe back toward top")
+    s.add_argument("--scroll-down", action="store_true", help="swipe downward")
+    s.add_argument("--wait-ms", type=int, default=600, help="settle delay in ms (default: 600)")
+    s.add_argument("--return-mode", choices=["manual", "hook", "nav-steps", "auto"], help="override return mode for run")
+    s.add_argument("--after-restart", action="store_true", help="use ext.hillclimb.navigate instead of resetView")
+    gn = s.add_mutually_exclusive_group(); gn.add_argument("--emu", action="store_true"); gn.add_argument("--device", action="store_true")
+    s.set_defaults(fn=cmd_nav)
+
+    s = sub.add_parser("reload"); s.add_argument("run_dir")
+    s.add_argument("--restart", action="store_true", help="request Hot Restart instead of Hot Reload")
+    s.add_argument("--no-return", action="store_true", help="skip automatic return-to-screen after reload")
+    s.add_argument("--return-mode", choices=["manual", "hook", "nav-steps", "auto"], help="override return mode")
+    s.add_argument("--reload-method", choices=["flutter-run", "dds", "manual"], help="override reload method")
+    s.add_argument("--vm-service-uri", help="override/save VM Service / DDS URI from IDE Debug Console")
+    gr = s.add_mutually_exclusive_group(); gr.add_argument("--emu", action="store_true"); gr.add_argument("--device", action="store_true")
+    s.set_defaults(fn=cmd_reload)
 
     s = sub.add_parser("settle"); s.add_argument("run_dir"); s.add_argument("decision", nargs="?")
     s.add_argument("--list", action="store_true"); s.add_argument("--clear", action="store_true")

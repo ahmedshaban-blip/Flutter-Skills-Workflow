@@ -33,6 +33,8 @@ hc - Flutter UI hillclimb
 
   hc discover [--emu|--device] [--all]          discover interactive widgets via Accessibility XML (0 tokens)
   hc state list | add | remove | clear          manage BottomSheet / Dialog / inline UI states
+  hc nav list | add | remove | clear | run      0-token return-to-screen navigation (hook / nav-steps)
+  hc reload [--restart] [--emu|--device]        0-token Hot Reload (VM Service) + return to screen
   hc start                                      capture base + configured states, write prompt, print next command
   hc start --screen "Checkout" --criteria "clarity,layout,spacing"    (first time only)
   hc start --label final                        final score, reusing the last kept captures
@@ -68,7 +70,7 @@ case "$verb" in
     printf '%s\n' "$1" > "$state"
     echo "run dir: $1"
     ;;
-  lint|discover|state)
+  lint|discover|state|nav|reload)
     exec "$PY" "$script" "$verb" "$RUN" "$@"
     ;;
   start|finish|next|status|logs)

@@ -19,7 +19,19 @@ You do the building. You never produce a score.
 Ask for these together and wait for the answers before capturing or editing:
 
 - The screen and the route that opens it. Exclusions. The complaint in the user's own words. Languages and target sizes. Which states matter (empty, loading, error, long text, RTL if the app ships Arabic, plus any BottomSheets, Dialogs, or expandable widgets inside the screen).
-- **Reviewer**: which model and window will judge. Emphasise: a fresh chat per pass, images only, no repository link, no mention of what changed.
+- **Reviewer Mode**: let the user choose one of three modes:
+  1. `manual` (default) — user pastes into a fresh external chat window (strongest independence).
+  2. `api` — automated vision API call (`--api gemini|openai|openrouter`).
+  3. `subagent` — orchestrator spawns a **fresh, isolated read-only subagent per pass** (no code, no diff, no git, no round number, images + prompt file only) and lets the user choose a distinct `--subagent-model` (e.g. `pro` vs `flash` to separate judge and builder tiers).
+- **Reload Method** (how code edits are recompiled & reloaded between rounds — let the user choose):
+  1. `flutter-run` (recommended on Windows, 100% automatic) — user stops external IDE Run & Debug; orchestrator runs `flutter run -d <device>` as a background daemon and sends `r` (Hot Reload) / `R` (Hot Restart) to its stdin after every edit (full host recompile in <1s, zero manual clicks).
+  2. `dds` (works with VS Code / Antigravity Run & Debug) — user pastes the session's VM Service URI from Debug Console (`--vm-service-uri <URI>`); `hc reload` calls Flutter Tooling's `s0.reloadSources` / `hotReload` on DDS to trigger real host-side recompilation without stopping Run & Debug.
+  3. `manual` (default) — user presses Hot Reload (`r` / ⚡) in their IDE/terminal after each edit.
+- **Return-to-Screen Mode** (optional, 0 tokens between rounds): let the user choose how to return to the exact screen/tab after reload/restart:
+  - `manual` (default) — user returns to the screen manually.
+  - `hook` — invokes generic Dart VM Service extensions `ext.hillclimb.navigate` (after Hot Restart) / `ext.hillclimb.resetView` (after Hot Reload) in <50ms at 0 tokens.
+  - `nav-steps` — zero-code deterministic `adb` tap/back/scroll macro stored in `config.json` via `hc nav add` (works on **any** Flutter app without editing Dart code).
+  - `auto` — tries `hook` first if registered, falls back to `nav-steps` if configured, otherwise pauses for the user.
 - **Criteria**: propose 3–5 for this screen, each with a one-line meaning of success. Get agreement. Frozen for the whole climb.
 - **Budget**: 4 rounds by default.
 
@@ -27,7 +39,10 @@ Then:
 
 ```sh
 run=".hillclimb/<screen>"
-python3 <skill-dir>/scripts/hillclimb.py plan "$run" --screen "<screen>" --criteria "clarity,layout,spacing" --rounds 4
+python3 <skill-dir>/scripts/hillclimb.py plan "$run" --screen "<screen>" --criteria "clarity,layout,spacing" --rounds 4 \
+  --reviewer-mode subagent --subagent-model pro --reload-method flutter-run --return-mode auto --route "/target-route" --base-tab "0"
+# Or with VS Code Run & Debug (DDS):
+# ... --reload-method dds --vm-service-uri "http://127.0.0.1:54321/abc=/"
 ```
 
 If the screen contains interactive elements (a button opening a `BottomSheet`, `Dialog`, `Dropdown`, `Tab`, or inline card) or a **multi-step form** (inputs + `Continue`/`Next`), discover and register them at 0 tokens before the baseline capture:
@@ -50,24 +65,53 @@ if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;
 ```
 Then run with `flutter run --dart-define=HILLCLIMB_HOLD=true` during the climb so the screen stays frozen for clean capture with zero manual code edits or reverts.
 
-**In-app theme & locale switching (0 tokens, works on any Flutter app):** `hc start` automatically looks for debug-only Dart VM Service extensions:
+**In-app theme, locale & generic return-to-screen hooks (0 tokens, works on any Flutter app):** `hc start` / `hc nav run` / `hc reload` automatically look for debug-only Dart VM Service extensions:
 - `ext.hillclimb.setTheme` (`mode`: `light` | `dark` | `system`) — switches themes inside the running app on any screen (even Login or Splash).
 - `ext.hillclimb.setLocale` (`code`: e.g. `en` | `ar`) — activated when `--locales en,ar` is passed to `plan`/`start`/`shots`, capturing LTR + RTL automatically in the same run (silently falls back to the current locale if not registered).
+- `ext.hillclimb.navigate` (`route`, optional `tab`) — generic callback wired by the host app to jump straight to `--route` after a **Hot Restart** (0 tokens; for screens needing domain data, the app's callback or zero-code `hc nav add` steps supply it).
+- `ext.hillclimb.resetView` (`route`, optional `tab`) — generic callback wired by the host app to pop open modals/dialogs, switch back to `--base-tab`, and scroll to top after a **Hot Reload** (0 tokens; Hot Reload preserves all in-memory app data automatically).
 
-When `hc preflight` flags `[missing-theme-hook]` or `hc start` warns that `dark` matched `light`, **offer to add the hook automatically** following these strict non-destructive rules:
+When the user chooses `--return-mode hook` (or `auto`) and `ext.hillclimb.navigate` / `ext.hillclimb.resetView` are not yet registered in the project, **automatically create and wire them right after `plan`**, and also do the same when `hc preflight` flags `[missing-theme-hook]` or `hc start` warns that `dark` matched `light`, following these strict non-destructive rules:
 1. **Never overwrite or remove** any existing `kDebugMode` blocks, `registerExtension(...)` calls, or debug setup in the project — always append additively.
 2. Create a dedicated standalone helper file (e.g. `lib/app/hillclimb_debug_extensions.dart`) guarded by `if (!kDebugMode) return;` and a `bool _registered = false;` idempotency guard (so Hot Reload never throws an already-registered error).
-3. Wire both `ext.hillclimb.setTheme` and (if the app is localized) `ext.hillclimb.setLocale` to the repo's existing state manager (`Cubit`/`Bloc`, `Riverpod`, `Provider`/`ChangeNotifier`, `ValueNotifier`, or `GetX`) via a single additive call next to `MaterialApp`.
+3. Wire all needed callbacks via a single additive call next to `MaterialApp`:
+   - `ext.hillclimb.navigate` & `ext.hillclimb.resetView` (when `--return-mode hook|auto`) wired to the app's existing `NavigatorKey` / router (`go_router`, `onGenerateRoute`, etc.) and bottom-nav tab controller if present.
+   - `ext.hillclimb.setTheme` (when `dark` is tested) and `ext.hillclimb.setLocale` (when multiple locales are tested) wired to the repo's existing state manager (`Cubit`/`Bloc`, `Riverpod`, `Provider`/`ChangeNotifier`, `ValueNotifier`, or `GetX`).
+4. Note in one line which file was created and remind the user to do one Hot Restart (or full run) once if the app was already running so the new `kDebugMode` extensions register.
 ```dart
-if (kDebugMode) {
-  developer.registerExtension('ext.hillclimb.setTheme', (_, params) async {
-    onThemeMode(params['mode'] ?? 'light');
-    return developer.ServiceExtensionResponse.result('{"ok":true}');
-  });
-  developer.registerExtension('ext.hillclimb.setLocale', (_, params) async {
-    onLocale(params['code'] ?? 'en');
-    return developer.ServiceExtensionResponse.result('{"ok":true}');
-  });
+bool _registered = false;
+void registerHillclimbDebugExtensions({
+  void Function(String mode)? onThemeMode,
+  void Function(String code)? onLocale,
+  void Function(String route, String? tab)? onNavigate,
+  void Function(String route, String? tab)? onResetView,
+}) {
+  if (!kDebugMode || _registered) return;
+  _registered = true;
+  if (onThemeMode != null) {
+    developer.registerExtension('ext.hillclimb.setTheme', (_, p) async {
+      onThemeMode(p['mode'] ?? 'light');
+      return developer.ServiceExtensionResponse.result('{"ok":true}');
+    });
+  }
+  if (onLocale != null) {
+    developer.registerExtension('ext.hillclimb.setLocale', (_, p) async {
+      onLocale(p['code'] ?? 'en');
+      return developer.ServiceExtensionResponse.result('{"ok":true}');
+    });
+  }
+  if (onNavigate != null) {
+    developer.registerExtension('ext.hillclimb.navigate', (_, p) async {
+      onNavigate(p['route'] ?? '/', p['tab']);
+      return developer.ServiceExtensionResponse.result('{"ok":true}');
+    });
+  }
+  if (onResetView != null) {
+    developer.registerExtension('ext.hillclimb.resetView', (_, p) async {
+      onResetView(p['route'] ?? '/', p['tab']);
+      return developer.ServiceExtensionResponse.result('{"ok":true}');
+    });
+  }
 }
 ```
 If the extension is not registered in the project, `hc start` silently falls back to Android `cmd uimode night yes/no`. If the app also ignores system `uimode` and `dark` is >98.5% identical to `light` (ignoring OS status/nav bars and edge handles), the duplicate `dark` capture is dropped automatically so reviewer vision tokens are not wasted (pass `--keep-duplicate-dark` to retain).
@@ -92,6 +136,8 @@ hc preflight lib/features/<screen>/        # 0-token static Flutter UI check bef
 hc lint [--path lib] [--strict]            # 0-token design lint; reports before the judge sees anything
 hc discover [--emu|--device] [--limit 25]  # 0-token Accessibility XML discovery of interactive widgets
 hc state list | add | remove | clear       # register BottomSheet / Dialog / inline UI states
+hc nav list | add | remove | clear | run   # 0-token return-to-screen steps (hook or zero-code adb replay)
+hc reload [--restart] [--reload-method flutter-run|dds|manual] [--vm-service-uri <URI>] [--emu|--device]  # recompile + Hot Reload + return to screen/tab
 hc start --screen "<screen>" --criteria "a,b,c" --themes light,dark   # first time only (auto-scrolls long screens)
 hc start --scroll 0                        # disable auto-scroll (capture top viewport only)
 hc start --scroll N [--stitch]             # force up to N exact 0px-overlap pages (+ optional stitched preview)
@@ -139,11 +185,9 @@ $H status "$run"                      # where the climb stands
 Do not ask the user to choose criteria keys per round, edit JSON, or assemble paths. The only questions
 they answer are the ones at setup, and the only manual step per pass is carrying the reply back.
 
-Optional automation: `--api gemini|openai|openrouter` dispatches the brief to a vision API (keys from
-`GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`) and saves the reply itself. The brief is
-still the script's, and the reply still passes the same tally and validation — nothing the orchestrator
-writes reaches the judge. The judge must not share the builder's model family: set `HILLCLIMB_ORCHESTRATOR`
-(e.g. `gemini`, `codex`, `claude-code`) and the script refuses a judge from the same family.
+Optional automation:
+- `--api gemini|openai|openrouter` dispatches the brief to a vision API (keys from `GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`) and saves the reply itself. The judge must not share the builder's model family: set `HILLCLIMB_ORCHESTRATOR` (e.g. `gemini`, `codex`, `claude-code`) and the script refuses a judge from the same family.
+- `--reviewer-mode subagent --subagent-model <model>` (e.g. `pro` vs `flash`) prints a machine-friendly `SUBAGENT REVIEWER DISPATCH` block instead of pausing for clipboard paste. When active, the orchestrator MUST launch a **fresh, isolated read-only subagent per pass** (`invoke_subagent` with `TypeName: "research"` and `Model: <subagent_model>`), giving it **ONLY** the prompt text from `prompt_file` and the resized image paths (`images_dir` or `folder_A` + `folder_B`) — never code, diffs, round numbers, or hints — save its JSON reply to `save_reply_to`, run `hc finish`, apply edits, run `hc reload` (which triggers 0-token Hot Reload + `hc nav run`), and loop automatically until budget or stop condition.
 
 **Keep** only if the reviewer picked the new capture in the blind comparison **and** named no regression in it.
 A regression in the new capture is a hard block regardless of the pick. `same` counts as revert, a tie counts as revert.

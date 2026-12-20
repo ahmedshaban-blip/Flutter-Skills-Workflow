@@ -67,7 +67,7 @@ if /i "%VERB%"=="html" (
   exit /b %ERRORLEVEL%
 )
 
-for %%V in (start finish next status logs settle lint discover state) do (
+for %%V in (start finish next status logs settle lint discover state nav reload) do (
   if /i "%VERB%"=="%%V" (
     %PY% "%SCRIPT%" %VERB% "%RUN%" %ARGS%
     exit /b %ERRORLEVEL%
@@ -85,6 +85,8 @@ echo   hc preflight ^<dart-path^> [--strict]              0-token static Flutter
 echo   hc lint [--path lib] [--strict]                  free design lint (0 tokens), writes lint.json
 echo   hc discover [--emu^|--device] [--limit N] [--all] discover interactive widgets (0 tokens)
 echo   hc state list ^| add ^| remove ^| clear             manage BottomSheet / Dialog / inline UI states
+echo   hc nav list ^| add ^| remove ^| clear ^| run         0-token return-to-screen navigation (hook / nav-steps)
+echo   hc reload [--restart] [--emu^|--device]          0-token Hot Reload (VM Service) + return to screen
 echo   hc start [--scroll N] [--stitch] [--themes ...]  capture, resize, write prompt ^& copy to clipboard
 echo   hc start --screen "Checkout" --criteria "clarity,layout,spacing" --themes light,dark   (first time)
 echo   hc start --label final                           final score, reusing the last kept captures

@@ -1257,6 +1257,126 @@ class M14CaptureReliabilityFixes(Fixture):
         self.assertIn("aborting remaining states", err_buf.getvalue())
 
 
+class TestSubagentAndNavModes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hc-subnav-")
+        self.run = os.path.join(self.tmp, "run")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_plan_stores_reviewer_subagent_and_return_modes(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            hc.cmd_plan(hc.argparse.Namespace(
+                run_dir=self.run, screen="Checkout", criteria="clarity,layout",
+                rounds=4, themes="light", locales="ar",
+                reviewer_mode="subagent", subagent_model="pro",
+                return_mode="auto", route="/checkout", base_tab="0",
+            ))
+        cfg = hc.load(os.path.join(self.run, "config.json"))
+        self.assertEqual(cfg["reviewer_mode"], "subagent")
+        self.assertEqual(cfg["subagent_model"], "pro")
+        self.assertEqual(cfg["return_mode"], "auto")
+        self.assertEqual(cfg["route"], "/checkout")
+        self.assertEqual(cfg["base_tab"], "0")
+        self.assertIn("reviewer : subagent (model: pro)", buf.getvalue())
+        self.assertIn("return   : auto (route: /checkout)", buf.getvalue())
+
+    def test_nav_add_list_remove_clear_and_auto_fallback(self):
+        with redirect_stdout(io.StringIO()):
+            hc.cmd_plan(hc.argparse.Namespace(
+                run_dir=self.run, screen="Details", criteria="clarity",
+                rounds=4, themes="light", locales=None,
+                reviewer_mode="manual", subagent_model=None,
+                return_mode="auto", route="/details", base_tab="Overview|نظرة عامة",
+            ))
+            hc.cmd_nav(hc.argparse.Namespace(
+                run_dir=self.run, action="add", index=None,
+                tap="Open|فتح", tap_rel=None, back=False, scroll_up=False, scroll_down=False, wait_ms=400,
+            ))
+            hc.cmd_nav(hc.argparse.Namespace(
+                run_dir=self.run, action="add", index=None,
+                tap=None, tap_rel="0.5,0.2", back=False, scroll_up=False, scroll_down=False, wait_ms=300,
+            ))
+        cfg = hc.load(os.path.join(self.run, "config.json"))
+        self.assertEqual(len(cfg["nav_steps"]), 2)
+
+        # auto mode: tries hook first; when hook returns False, falls back to nav_steps replay
+        out = io.StringIO()
+        with redirect_stdout(out), \
+             mock.patch.object(hc, "_pick_single_device", return_value="emulator-5554"), \
+             mock.patch.object(hc, "_discover_vm_service", return_value=(None, None)), \
+             mock.patch.object(hc, "_replay_nav_steps", return_value=True) as mock_replay, \
+             mock.patch.object(hc, "_cleanup_vm_forward", return_value=None):
+            hc.cmd_nav(hc.argparse.Namespace(
+                run_dir=self.run, action="run", return_mode="auto",
+                after_restart=True, emu=True, device=False,
+            ))
+        mock_replay.assert_called_once()
+        self.assertIn("returned to screen via 2 nav_steps", out.getvalue())
+
+        # hook succeeds -> does not call _replay_nav_steps
+        out2 = io.StringIO()
+        with redirect_stdout(out2), \
+             mock.patch.object(hc, "_pick_single_device", return_value="emulator-5554"), \
+             mock.patch.object(hc, "_discover_vm_service", return_value=("http://127.0.0.1:9999/", "9999")), \
+             mock.patch.object(hc, "_vm_service_reset_view", return_value=True) as mock_reset, \
+             mock.patch.object(hc, "_replay_nav_steps", return_value=True) as mock_replay2, \
+             mock.patch.object(hc, "_cleanup_vm_forward", return_value=None), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc.cmd_nav(hc.argparse.Namespace(
+                run_dir=self.run, action="run", return_mode="auto",
+                after_restart=False, emu=True, device=False,
+            ))
+        mock_reset.assert_called_once()
+        mock_replay2.assert_not_called()
+        self.assertIn("ext.hillclimb.resetView", out2.getvalue())
+
+        # remove + clear
+        with redirect_stdout(io.StringIO()):
+            hc.cmd_nav(hc.argparse.Namespace(run_dir=self.run, action="remove", index="1"))
+        self.assertEqual(len(hc.load(os.path.join(self.run, "config.json"))["nav_steps"]), 1)
+        with redirect_stdout(io.StringIO()):
+            hc.cmd_nav(hc.argparse.Namespace(run_dir=self.run, action="clear"))
+        self.assertEqual(hc.load(os.path.join(self.run, "config.json"))["nav_steps"], [])
+
+    def test_reload_calls_vm_reload_and_nav_run(self):
+        with redirect_stdout(io.StringIO()):
+            hc.cmd_plan(hc.argparse.Namespace(
+                run_dir=self.run, screen="Home", criteria="clarity",
+                rounds=4, themes="light", locales=None,
+                reviewer_mode="subagent", subagent_model="flash",
+                return_mode="hook", route="/home", base_tab="0",
+            ))
+        out = io.StringIO()
+        with redirect_stdout(out), \
+             mock.patch.object(hc, "_pick_single_device", return_value="emulator-5554"), \
+             mock.patch.object(hc, "_discover_vm_service", return_value=("http://127.0.0.1:9999/", "9999")), \
+             mock.patch.object(hc, "_vm_service_reload_sources", return_value=True) as mock_reload, \
+             mock.patch.object(hc, "cmd_nav") as mock_nav, \
+             mock.patch.object(hc, "_cleanup_vm_forward", return_value=None), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            hc.cmd_reload(hc.argparse.Namespace(
+                run_dir=self.run, restart=False, no_return=False,
+                return_mode=None, emu=True, device=False,
+            ))
+        mock_reload.assert_called_once()
+        mock_nav.assert_called_once()
+        self.assertIn("triggered Hot Reload via Dart VM Service", out.getvalue())
+
+    def test_format_subagent_action_compare_and_score(self):
+        txt_score = hc._format_subagent_action(self.run, "0", False, "pro")
+        self.assertIn("subagent_model : pro", txt_score)
+        self.assertIn("images_dir", txt_score)
+        self.assertIn("isolation_rule", txt_score)
+        txt_cmp = hc._format_subagent_action(self.run, "1", True, "flash")
+        self.assertIn("subagent_model : flash", txt_cmp)
+        self.assertIn("folder_A", txt_cmp)
+        self.assertIn("folder_B", txt_cmp)
+        self.assertIn("--compare", txt_cmp)
+
+
 # ---------- entry point ----------
 
 if __name__ == "__main__":
