@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -202,6 +203,35 @@ class M5WebLint(Fixture):
         self.assertEqual(self.load("lint.json")["suspects"], 0)
         self.assertIn("lint OK", out)
 
+    def test_default_project_scan_covers_vanilla_and_next_layouts(self):
+        project = os.path.join(self.tmp, "project")
+        os.makedirs(os.path.join(project, "app"), exist_ok=True)
+        os.makedirs(os.path.join(project, "pages"), exist_ok=True)
+        with open(os.path.join(project, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write('<meta name="viewport" content="width=device-width">\\n<button class="btn">Go</button>')
+        with open(os.path.join(project, "styles.css"), "w", encoding="utf-8") as fh:
+            fh.write(".btn:focus { outline: none; }\\n")
+        with open(os.path.join(project, "main.mjs"), "w", encoding="utf-8") as fh:
+            fh.write("document.querySelector('button')\\n")
+        with open(os.path.join(project, "app", "page.tsx"), "w", encoding="utf-8") as fh:
+            fh.write("export default function Page() { return <Image src='/hero.png' />; }\\n")
+        with open(os.path.join(project, "pages", "index.jsx"), "w", encoding="utf-8") as fh:
+            fh.write("export default function Page() { return <main />; }\\n")
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(project)
+            with redirect_stdout(io.StringIO()):
+                hc.cmd_lint(SimpleNamespace(run_dir=self.run, path=None, strict=False))
+        finally:
+            os.chdir(old_cwd)
+
+        report = self.load("lint.json")
+        self.assertEqual(report["files"], 5)
+        checks = {item["check"] for item in report["findings"]}
+        self.assertIn("hidden-focus", checks)
+        self.assertIn("image-alt", checks)  # Next.js <Image> is covered too.
+
 
 # ---------- M6: Phantom guard ----------
 
@@ -214,6 +244,59 @@ class M6Phantom(Fixture):
         code, out = run_cli("start", self.run, "--manual", "--no-clip")
         self.assertEqual(code, hc.PENDING)
         self.assertIn("PHANTOM", out)
+
+
+# ---------- M-reviewer: Isolated subagent dispatch ----------
+
+class SubagentReviewerMode(Fixture):
+    def test_multiple_browser_locales_are_saved_for_the_climb(self):
+        fresh_run = os.path.join(self.tmp, "multilingual-run")
+        os.makedirs(fresh_run, exist_ok=True)
+        make_web_shots(fresh_run, "0")
+        code, out = run_cli(
+            "start", fresh_run, "--manual", "--no-clip", "--screen", "Home",
+            "--criteria", "hierarchy,responsive", "--locales", "en-US,ar-EG",
+        )
+        self.assertEqual(code, 0, out)
+        cfg = json.load(open(os.path.join(fresh_run, "config.json"), encoding="utf-8"))
+        self.assertEqual(cfg["locales"], ["en-US", "ar-EG"])
+        self.assertEqual(
+            hc._base_rel_for("light/desktop-ar-EG-state-filter-modal.png"),
+            "light/desktop-ar-EG.png",
+        )
+
+    def test_api_mode_persists_provider_choice(self):
+        code, out = run_cli("plan", self.run, "--reviewer-mode", "api", "--api", "openai")
+        self.assertEqual(code, 0, out)
+        cfg = self.load("config.json")
+        self.assertEqual(cfg["reviewer_mode"], "api")
+        self.assertEqual(cfg["api_provider"], "openai")
+
+    def test_subagent_dispatches_isolated_baseline_and_compare_passes(self):
+        make_web_shots(self.run, "0")
+        code, out = run_cli(
+            "start", self.run, "--manual", "--no-clip", "--screen", "Dashboard",
+            "--criteria", "hierarchy,responsive", "--reviewer-mode", "subagent",
+            "--subagent-model", "flash",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("SUBAGENT REVIEWER DISPATCH", out)
+        self.assertIn("reviewer_mode  : subagent", out)
+        self.assertIn("subagent_model : flash", out)
+        self.assertIn("prompt_file", out)
+        self.assertIn("images_dir", out)
+        self.assertIn("save_reply_to", out)
+        self.assertIn("NO source, diff, round number", out)
+
+        code, out = run_cli("finish", self.run, "0", self.write("baseline.json", score_reply()))
+        self.assertEqual(code, 0, out)
+        make_web_shots(self.run, "1", rgb=(180, 30, 40))
+        code, out = run_cli("start", self.run, "--manual", "--no-clip")
+        self.assertEqual(code, 0, out)
+        self.assertIn("SUBAGENT REVIEWER DISPATCH", out)
+        self.assertIn("folder_A", out)
+        self.assertIn("folder_B", out)
+        self.assertIn("subagent-compare-reply.json", out)
 
 
 # ---------- M-api: Model family guard ----------
@@ -263,6 +346,19 @@ class M8AndM9DiscoverStatesDelta(Fixture):
         cfg = self.load("config.json")
         self.assertEqual(len(cfg["states"]), 2)
         self.assertEqual(cfg["states"][1]["viewports"], ["mobile"])
+
+        code, _ = run_cli("state", self.run, "add", "Delete action", "--text", "Delete", "--reset", "click_again")
+        self.assertEqual(code, 2)  # A destructive-looking trigger cannot be re-fired to close it.
+
+        code, out = run_cli(
+            "state", self.run, "add", "nested-form", "--text", "Continue",
+            "--pre-click", "testid:open-account", "--pre-click", "text:Edit profile",
+            "--fill", "input[name=email]=>demo@example.test", "--reset", "escape",
+        )
+        self.assertEqual(code, 0, out)
+        nested = self.load("config.json")["states"][-1]
+        self.assertEqual([x["sel_type"] for x in nested["pre_clicks"]], ["testid", "text"])
+        self.assertEqual(nested["fills"][0]["value"], "demo@example.test")
 
     def test_delta_filter_keeps_base_viewport_context_by_default(self):
         make_web_shots(self.run, "0")

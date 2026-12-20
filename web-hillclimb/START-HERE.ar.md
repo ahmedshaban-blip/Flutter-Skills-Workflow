@@ -7,7 +7,7 @@ npm install -D playwright
 npx playwright install chromium
 ```
 
-شغّل سيرفر التطوير بتاع مشروعك في تيرمينال تاني (مثلًا `npm run dev`) وتأكد إن الـ URL شغال.
+شغّل سيرفر التطوير بتاع مشروعك في تيرمينال تاني (مثلًا `npm run dev`) وتأكد إن الـ URL شغال. شغّل أوامر `hc` من جذر المشروع. للـRTL استخدم `--locale ar-EG`، أو `--locales en-US,ar-EG` لالتقاط اللغتين في كل جولة.
 
 ## 2) أول جولة (البيزلاين)
 
@@ -18,7 +18,13 @@ hc start --url "http://localhost:3000" \
   --viewports desktop,mobile --themes light,dark
 ```
 
-*(لو الصفحة فيها Modal أو Drawer أو Dropdown أو Tab عاوز تحسنه معاها، شغّل `hc discover` الأول وبعدين `hc state add "modal-name" --pick 1 --reset escape`.)*
+اختَر المراجع في أول أمر `hc start`:
+
+- `manual` (الافتراضي): شات خارجي جديد لكل مراجعة.
+- `api`: أضف `--reviewer-mode api --api openai` (أو `gemini` / `openrouter`).
+- `subagent`: أضف `--reviewer-mode subagent --subagent-model pro`؛ اتبع كتلة `SUBAGENT REVIEWER DISPATCH`، وأرسل للمراجع البرومبت والصور فقط، ثم احفظ الرد في المسار الذي يطبعه.
+
+الإعداد يُحفظ للجولات التالية. *(لو الصفحة فيها Modal أو Drawer أو Dropdown أو Tab عاوز تحسنه معاها، شغّل `hc discover` الأول وبعدين `hc state add "modal-name" --pick 1 --reset escape`.)*
 
 ## 3) كل تعديل بعد ذلك
 

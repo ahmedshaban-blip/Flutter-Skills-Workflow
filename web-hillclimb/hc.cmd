@@ -82,10 +82,11 @@ echo hc - Web UI hillclimb (Windows, framework-agnostic)
 echo.
 echo   hc discover [--url URL] [--viewport desktop] [--limit 25]  discover interactive DOM controls (0 tokens)
 echo   hc state list ^| add ^| remove ^| clear                       manage Modal / Drawer / Dropdown / Tab states
-echo   hc lint [--path src] [--strict]                            free web design lint (0 tokens), writes lint.json
+echo   hc lint [--path .] [--strict]                              free web design lint (0 tokens), writes lint.json
 echo   hc preflight ^<web-path^> [--strict]                         0-token static web UI check
 echo   hc start --url http://localhost:3000 --screen "Home" --criteria "hierarchy,responsive,readability"
 echo   hc start                                                   capture viewports + states, write prompt, copy to clipboard
+echo   hc start --reviewer-mode manual^|api^|subagent              choose reviewer mode (API requires --api)
 echo   hc start --label final                                     final score, reusing the last kept captures
 echo   hc start --strict-delta ^| --all-states                     control delta token filter on multi-state rounds
 echo   hc finish 0 ^<reply^>                                        the baseline score

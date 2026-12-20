@@ -14,7 +14,7 @@ Subcommands
   finish       <run-dir> <label> [reply] [--clip] [--compare [REPLY]] [--skeptic REPLY] [--api ...]
   settle       <run-dir> [decision] [--list|--clear]  record settled design decisions
   preflight    <web-path> [--strict]                  0-token static web UI check
-  lint         <run-dir> [--path src] [--strict]      free web design lint; writes lint.json before judging
+  lint         <run-dir> [--path .] [--strict]        free web design lint; writes lint.json before judging
   logs         <run-dir> [--round N]
   compare-html <run-dir> [label] [--kept N] [--summary] [--all-rounds] [--embed] [--open]
   status       <run-dir>
@@ -137,6 +137,28 @@ def parse_viewports(raw=None, cfg=None):
     if cfg and cfg.get("viewports"):
         return list(cfg["viewports"])
     return list(DEFAULT_VIEWPORTS)
+
+
+def parse_locales(raw=None, cfg=None):
+    """Return fixed browser locales for every capture, preserving user-specified BCP-47 tags."""
+    if raw is not None:
+        values = [value.strip() for value in str(raw).split(",") if value.strip()]
+    elif cfg and cfg.get("locales"):
+        values = list(cfg["locales"])
+    elif cfg and cfg.get("locale"):
+        values = [cfg["locale"]]
+    else:
+        values = []
+    unique = []
+    seen = set()
+    for value in values:
+        if not re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", str(value)):
+            die(f"invalid locale '{value}'; use BCP-47 tags such as en-US or ar-EG")
+        normalized = str(value).replace("_", "-")
+        if normalized.casefold() not in seen:
+            unique.append(normalized)
+            seen.add(normalized.casefold())
+    return unique
 
 
 def format_settled(cfg):
@@ -306,6 +328,9 @@ def cmd_plan(args):
     cfg_path = os.path.join(root, "config.json")
     themes = parse_themes(getattr(args, "themes", None))
     viewports = parse_viewports(getattr(args, "viewports", None))
+    locales = parse_locales(getattr(args, "locales", None))
+    if getattr(args, "locale", None):
+        locales = parse_locales(args.locale)
     if os.path.exists(cfg_path):
         cfg = load(cfg_path)
         if getattr(args, "themes", None):
@@ -316,8 +341,17 @@ def cmd_plan(args):
             cfg["url"] = args.url
         if getattr(args, "wait_selector", None):
             cfg["wait_selector"] = args.wait_selector
+        if getattr(args, "locales", None):
+            cfg["locales"] = locales
         if getattr(args, "locale", None):
             cfg["locale"] = args.locale
+            cfg["locales"] = locales
+        if getattr(args, "reviewer_mode", None):
+            cfg["reviewer_mode"] = args.reviewer_mode
+        if getattr(args, "subagent_model", None):
+            cfg["subagent_model"] = args.subagent_model
+        if getattr(args, "api", None):
+            cfg["api_provider"] = args.api
         dump(cfg_path, cfg)
         print(f"run already planned: {root}")
     else:
@@ -331,11 +365,19 @@ def cmd_plan(args):
             "url": getattr(args, "url", None),
             "wait_selector": getattr(args, "wait_selector", None),
             "locale": getattr(args, "locale", None),
+            "locales": locales,
             "full_page": bool(getattr(args, "full_page", False)),
             "states": [],
             "settled": [],
+            "reviewer_mode": getattr(args, "reviewer_mode", None) or "manual",
+            "subagent_model": getattr(args, "subagent_model", None) or "pro",
+            "api_provider": getattr(args, "api", None),
             "created": now(),
-            "reviewer": "external vision pass, fresh chat, one per round",
+            "reviewer": (
+                f"isolated subagent ({getattr(args, 'subagent_model', None) or 'pro'}), fresh session, images + prompt only"
+                if (getattr(args, "reviewer_mode", None) or "manual") == "subagent"
+                else "external vision pass, fresh chat, one per round"
+            ),
         }
         dump(cfg_path, cfg)
     os.makedirs(os.path.join(root, "shots"), exist_ok=True)
@@ -344,7 +386,13 @@ def cmd_plan(args):
     print(f"criteria : {', '.join(cfg['criteria']) or '(not set yet)'}")
     print(f"themes   : {', '.join(cfg.get('themes', DEFAULT_THEMES))}")
     print(f"viewports: {', '.join(cfg.get('viewports', DEFAULT_VIEWPORTS))}")
+    configured_locales = cfg.get("locales") or ([cfg.get("locale")] if cfg.get("locale") else [])
+    if configured_locales:
+        print(f"locales  : {', '.join(configured_locales)}")
     print(f"states   : {len(cfg.get('states') or [])} interactive state(s)")
+    reviewer_mode = cfg.get("reviewer_mode") or "manual"
+    reviewer_model = cfg.get("subagent_model") or "pro"
+    print(f"reviewer : {reviewer_mode}" + (f" (model: {reviewer_model})" if reviewer_mode == "subagent" else ""))
     print(f"budget   : {cfg['rounds']} rounds")
     print(f"shots go : {os.path.join(root, 'shots')}/<label>/<theme>/<viewport>.png")
 
@@ -550,7 +598,31 @@ def cmd_discover(args):
     if len(shown) < len(items):
         print(f"\n  ... showing first {len(shown)} of {len(items)} elements (full list in {out_path}; pass --limit 0 to print all)")
     print("\nTo register a state (e.g. a Modal, Drawer, Dropdown, or Tab):")
-    print(f"  {nxt('state', root, 'add \"<state-name>\" --pick 1 --reset escape')}")
+    next_state_cmd = 'add "<state-name>" --pick 1 --reset escape'
+    print(f"  {nxt('state', root, next_state_cmd)}")
+
+
+_DESTRUCTIVE_LABEL_RE = re.compile(
+    r"\b(delete|remove|logout|sign\s*out|submit|pay|purchase|transfer|send|confirm)\b|"
+    r"حذف|خروج|دفع|شراء|إرسال|ارسال|تأكيد|تاكيد",
+    re.I,
+)
+
+
+def _parse_web_locator(raw):
+    value = str(raw or "").strip()
+    prefix, sep, target = value.partition(":")
+    prefix = prefix.lower() if sep else "text"
+    target = target.strip() if sep else value
+    if prefix in ("css", "selector"):
+        return {"sel_type": "css", "target": target, "selector": target}
+    if prefix == "testid":
+        return {"sel_type": "testid", "target": target, "selector": f'[data-testid="{target}"]'}
+    if prefix == "id":
+        return {"sel_type": "id", "target": target, "selector": f"#{target}"}
+    if prefix in ("text", "label"):
+        return {"sel_type": "text", "target": target, "selector": ""}
+    die(f"invalid locator '{raw}'; use css:<selector>, testid:<id>, id:<id>, or text:<label>")
 
 
 def cmd_state(args):
@@ -599,6 +671,16 @@ def cmd_state(args):
             die(f"invalid --reset '{reset}'; use escape, click_again, click:<selector>, reload, or none")
         wait_ms = int(args.wait_ms or 500)
         st_vps = parse_viewports(args.viewports) if getattr(args, "viewports", None) else None
+        pre_clicks = [_parse_web_locator(v) for v in (getattr(args, "pre_click", None) or [])]
+        fills = []
+        for spec in (getattr(args, "fill", None) or []):
+            selector, sep, text = str(spec).partition("=>")
+            if not sep:
+                selector, sep, text = str(spec).partition("=")
+            selector = selector.strip()
+            if not sep or not selector:
+                die(f"invalid --fill '{spec}'; use CSS_SELECTOR=>TEST_VALUE (for example input[name=email]=>demo@example.test)")
+            fills.append({"selector": selector, "value": text})
 
         sel_type = None
         target = None
@@ -631,6 +713,21 @@ def cmd_state(args):
         else:
             die("state add needs one of: --pick N, --testid \"id\", --selector \"css\", or --text \"Label\"")
 
+        dangerous_values = [str(target or "")] + [str(item.get("target") or "") for item in pre_clicks]
+        dangerous_target = next((value for value in dangerous_values if _DESTRUCTIVE_LABEL_RE.search(value)), None)
+        if dangerous_target:
+            if reset in ("none", "click_again"):
+                die(
+                    f"safety block: '{dangerous_target}' looks destructive; --reset '{reset}' is forbidden. "
+                    "Only register it when it opens a safe confirmation UI, then dismiss with escape, "
+                    "reload, or a safe click:<selector>. Never activate the confirmation action."
+                )
+            print(
+                f"SAFETY NOTE: '{dangerous_target}' looks destructive. Verify it only opens a dismissible "
+                "confirmation UI; the capture must never activate the final destructive action.",
+                file=sys.stderr,
+            )
+
         entry = {
             "name": slug,
             "sel_type": sel_type,
@@ -638,6 +735,8 @@ def cmd_state(args):
             "selector": selector,
             "reset": reset,
             "wait_ms": wait_ms,
+            "pre_clicks": pre_clicks,
+            "fills": fills,
         }
         if rel:
             entry["rel"] = rel
@@ -657,7 +756,8 @@ def cmd_state(args):
         dump(cfg_path, cfg)
         verb = "updated" if replaced else "added"
         vp_note = f" viewports={','.join(st_vps)}" if st_vps else ""
-        print(f"{verb} state '{slug}': {sel_type}={target} reset={reset} wait={wait_ms}ms{vp_note}")
+        action_note = f" pre-clicks={len(pre_clicks)} fills={len(fills)}" if pre_clicks or fills else ""
+        print(f"{verb} state '{slug}': {sel_type}={target} reset={reset} wait={wait_ms}ms{vp_note}{action_note}")
         return
 
     die(f"unknown state action '{action}'; use list, add, remove, or clear")
@@ -691,7 +791,9 @@ async function locateTrigger(page, st) {
 
 const browser = await chromium.launch({ headless: true });
 const captured = [];
+const locales = (cfg.locales && cfg.locales.length) ? cfg.locales : [cfg.locale || ''];
 try {
+  for (const locale of locales) {
   for (const theme of cfg.themes) {
     for (const vp of cfg.viewports) {
       const context = await browser.newContext({
@@ -699,7 +801,7 @@ try {
         deviceScaleFactor: 1,
         colorScheme: theme,
         reducedMotion: 'reduce',
-        locale: cfg.locale || undefined,
+        locale: locale || undefined,
       });
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
@@ -709,14 +811,45 @@ try {
       await page.waitForTimeout(cfg.settleMs || 900);
 
       const dir = `${cfg.outDir}/${theme}`;
+      const localeSuffix = locales.length > 1 ? `-${String(locale).replace(/_/g, '-')}` : '';
+      const captureName = `${vp.name}${localeSuffix}`;
       await fs.mkdir(dir, { recursive: true });
-      const basePath = `${dir}/${vp.name}.png`;
+      const basePath = `${dir}/${captureName}.png`;
       await page.screenshot({ path: basePath, fullPage: cfg.fullPage, animations: 'disabled' });
-      captured.push({ file: `${theme}/${vp.name}.png`, theme, viewport: vp.name, state: 'default', width: vp.width, height: vp.height });
-      console.log(`captured ${basePath} (${vp.width}x${vp.height}, ${theme})`);
+      captured.push({ file: `${theme}/${captureName}.png`, theme, viewport: vp.name, language: locale || null, state: 'default', width: vp.width, height: vp.height });
+      console.log(`captured ${basePath} (${vp.width}x${vp.height}, ${theme}${locale ? `, ${locale}` : ''})`);
 
       for (const st of (cfg.states || [])) {
         if (st.viewports && st.viewports.length && !st.viewports.includes(vp.name)) continue;
+        let setupFailed = false;
+        for (const prerequisite of (st.pre_clicks || [])) {
+          const preLoc = await locateTrigger(page, prerequisite);
+          if (!preLoc) {
+            console.error(`WARNING: ${theme}/${vp.name} state '${st.name}': prerequisite '${prerequisite.target}' not found; skipping state`);
+            setupFailed = true;
+            break;
+          }
+          await preLoc.scrollIntoViewIfNeeded().catch(() => {});
+          await preLoc.click({ timeout: 8000 });
+          await page.waitForTimeout(st.wait_ms || 500);
+        }
+        if (!setupFailed) {
+          for (const fill of (st.fills || [])) {
+            const field = page.locator(fill.selector).first();
+            if (!(await field.count()) || (await field.getAttribute('type')) === 'password') {
+              console.error(`WARNING: ${theme}/${vp.name} state '${st.name}': fill target '${fill.selector}' missing or password-type; skipping state`);
+              setupFailed = true;
+              break;
+            }
+            await field.fill(fill.value);
+          }
+        }
+        if (setupFailed) {
+          await page.goto(cfg.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+          if (cfg.waitSelector) await page.locator(cfg.waitSelector).first().waitFor({ state: 'visible', timeout: 30000 });
+          await page.waitForTimeout(500);
+          continue;
+        }
         const loc = await locateTrigger(page, st);
         if (loc) {
           await loc.scrollIntoViewIfNeeded().catch(() => {});
@@ -728,9 +861,9 @@ try {
           continue;
         }
         await page.waitForTimeout(st.wait_ms || 500);
-        const stPath = `${dir}/${vp.name}-state-${st.name}.png`;
+        const stPath = `${dir}/${captureName}-state-${st.name}.png`;
         await page.screenshot({ path: stPath, fullPage: false, animations: 'disabled' });
-        captured.push({ file: `${theme}/${vp.name}-state-${st.name}.png`, theme, viewport: vp.name, state: `state-${st.name}`, width: vp.width, height: vp.height });
+        captured.push({ file: `${theme}/${captureName}-state-${st.name}.png`, theme, viewport: vp.name, language: locale || null, state: `state-${st.name}`, width: vp.width, height: vp.height });
         console.log(`captured ${stPath} (state '${st.name}')`);
 
         const reset = st.reset || 'escape';
@@ -754,6 +887,7 @@ try {
       await context.close();
     }
   }
+  }
   console.log('__MANIFEST__' + JSON.stringify(captured));
 } finally { await browser.close(); }
 """
@@ -771,6 +905,10 @@ def cmd_shots(args):
         die("Node.js is required for Playwright capture. Install Node.js 18+ and retry.")
     themes = parse_themes(getattr(args, "themes", None), cfg)
     vp_names = parse_viewports(getattr(args, "viewports", None), cfg)
+    locale_arg = getattr(args, "locales", None)
+    if getattr(args, "locale", None):
+        locale_arg = args.locale
+    locales = parse_locales(locale_arg, cfg)
     viewports = [{"name": name, "width": PROFILES[name][0], "height": PROFILES[name][1]} for name in vp_names]
     states = cfg.get("states") or []
     out_dir = os.path.abspath(os.path.join(root, "shots", label))
@@ -780,7 +918,8 @@ def cmd_shots(args):
         "url": url, "outDir": out_dir, "themes": themes, "viewports": viewports,
         "states": states, "waitSelector": wait_selector,
         "fullPage": bool(getattr(args, "full_page", False) or cfg.get("full_page", False)),
-        "locale": getattr(args, "locale", None) or cfg.get("locale"),
+        "locales": locales,
+        "locale": locales[0] if len(locales) == 1 else None,
         "settleMs": 900,
     }
     try:
@@ -804,16 +943,18 @@ def cmd_shots(args):
         print(proc.stderr.strip(), file=sys.stderr)
 
     if not captured_images:
+        fallback_locales = locales or [None]
         captured_images = [
-            {"file": f"{theme}/{vp['name']}.png", "theme": theme, "viewport": vp["name"],
+            {"file": f"{theme}/{vp['name'] + ('-' + locale.replace('_', '-') if len(locales) > 1 and locale else '')}.png",
+             "theme": theme, "viewport": vp["name"], "language": locale,
              "state": "default", "width": vp["width"], "height": vp["height"]}
-            for theme in themes for vp in viewports
+            for locale in fallback_locales for theme in themes for vp in viewports
         ]
 
     manifest = {
         "label": label, "when": now(), "url": url, "themes": themes,
         "viewports": viewports, "states": [s.get("name") for s in states],
-        "language": options["locale"], "capture": "Playwright Chromium",
+        "language": options["locale"], "languages": locales, "capture": "Playwright Chromium",
         "full_page": options["fullPage"],
         "images": captured_images,
     }
@@ -1411,6 +1552,37 @@ def _format_action(cmd):
     )
 
 
+def _format_subagent_action(root, label, is_compare, subagent_model):
+    prompt_file = os.path.abspath(os.path.join(
+        rd(root, label), "prompt-compare.md" if is_compare else "prompt.md"
+    ))
+    reply_file = os.path.abspath(os.path.join(
+        rd(root, label), "subagent-compare-reply.json" if is_compare else "subagent-reply.json"
+    ))
+    upload_dir = os.path.abspath(os.path.join(root, "upload", label))
+    finish_cmd = nxt(
+        "finish", root,
+        f"{label} --compare {reply_file}" if is_compare else f"{label} {reply_file}",
+    )
+    lines = [
+        f"\n{_bold('--- SUBAGENT REVIEWER DISPATCH (isolated fresh session) ---')}",
+        "  reviewer_mode  : subagent",
+        f"  subagent_model : {subagent_model or 'pro'}",
+        f"  prompt_file    : {prompt_file}",
+    ]
+    if is_compare:
+        lines.append(f"  folder_A       : {os.path.join(upload_dir, 'A')}")
+        lines.append(f"  folder_B       : {os.path.join(upload_dir, 'B')}")
+    else:
+        lines.append(f"  images_dir     : {upload_dir}")
+    lines.extend([
+        f"  save_reply_to  : {reply_file}",
+        "  isolation_rule : fresh subagent per pass; give it ONLY the prompt and listed images (NO source, diff, round number, or hints).",
+        f"  then           : {_bold(finish_cmd)}\n",
+    ])
+    return "\n".join(lines)
+
+
 def cmd_start(args):
     root = args.run_dir
     cfg_path = os.path.join(root, "config.json")
@@ -1423,16 +1595,30 @@ def cmd_start(args):
             rounds=args.rounds, themes=args.themes, url=args.url,
             viewports=args.viewports, wait_selector=args.wait_selector,
             full_page=args.full_page, locale=getattr(args, "locale", None),
+            locales=getattr(args, "locales", None),
+            reviewer_mode=getattr(args, "reviewer_mode", None),
+            subagent_model=getattr(args, "subagent_model", None),
+            api=getattr(args, "api", None),
         ))
         print()
     else:
         cfg = load(cfg_path)
         changed = False
         for key, value in (("url", args.url), ("wait_selector", args.wait_selector),
-                           ("locale", getattr(args, "locale", None))):
+                           ("locale", getattr(args, "locale", None)),
+                           ("reviewer_mode", getattr(args, "reviewer_mode", None)),
+                           ("subagent_model", getattr(args, "subagent_model", None)),
+                           ("api_provider", getattr(args, "api", None))):
             if value is not None and cfg.get(key) != value:
                 cfg[key] = value
                 changed = True
+        if getattr(args, "locales", None):
+            cfg["locales"] = parse_locales(args.locales)
+            cfg["locale"] = None
+            changed = True
+        elif getattr(args, "locale", None):
+            cfg["locales"] = parse_locales(args.locale)
+            changed = True
         if args.themes:
             cfg["themes"] = parse_themes(args.themes)
             changed = True
@@ -1442,15 +1628,27 @@ def cmd_start(args):
         if args.full_page and not cfg.get("full_page"):
             cfg["full_page"] = True
             changed = True
+        if (getattr(args, "reviewer_mode", None) in ("manual", "subagent")
+                and not getattr(args, "api", None) and cfg.get("api_provider")):
+            cfg["api_provider"] = None
+            changed = True
         if changed:
             dump(cfg_path, cfg)
+
+    cfg = load(cfg_path, {})
+    eff_reviewer_mode = getattr(args, "reviewer_mode", None) or cfg.get("reviewer_mode") or "manual"
+    eff_subagent_model = getattr(args, "subagent_model", None) or cfg.get("subagent_model") or "pro"
+    explicit_non_api = getattr(args, "reviewer_mode", None) in ("manual", "subagent")
+    eff_api_provider = getattr(args, "api", None) or (None if explicit_non_api else cfg.get("api_provider"))
+    if eff_reviewer_mode == "api" and not eff_api_provider:
+        die("reviewer-mode api needs a provider: pass --api gemini|openai|openrouter")
 
     label = str(label_hint or pick_label(root))
     is_final = label == "final"
     is_baseline = label in ("0", "review")
 
     if not is_final:
-        cmd_lint(argparse.Namespace(run_dir=root, path=getattr(args, "lint_path", None) or "src",
+        cmd_lint(argparse.Namespace(run_dir=root, path=getattr(args, "lint_path", None) or ".",
                                     strict=bool(getattr(args, "strict", False))))
         print()
 
@@ -1463,10 +1661,11 @@ def cmd_start(args):
             run_dir=root, label=label, url=args.url, themes=args.themes,
             viewports=args.viewports, wait_selector=args.wait_selector,
             full_page=args.full_page, locale=getattr(args, "locale", None),
+            locales=getattr(args, "locales", None),
         ))
     print()
 
-    no_clip = args.no_clip or bool(args.api)
+    no_clip = args.no_clip or bool(eff_api_provider) or eff_reviewer_mode == "subagent"
     all_states = bool(getattr(args, "all_states", False))
     strict_delta = bool(getattr(args, "strict_delta", False))
 
@@ -1480,8 +1679,11 @@ def cmd_start(args):
             run_dir=root, label=label, compare=kept, no_clip=no_clip,
             all_states=all_states, strict_delta=strict_delta,
         ))
-        if args.api:
-            _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True)
+        if eff_api_provider:
+            _run_api_compare(root, label, kept, eff_api_provider, args.api_model, args.api_url, fast=True)
+            return
+        if eff_reviewer_mode == "subagent":
+            print(_format_subagent_action(root, label, True, eff_subagent_model))
             return
         print(_format_action(f"{nxt('finish', root, f'{label} --compare --clip')}"))
         return
@@ -1495,21 +1697,24 @@ def cmd_start(args):
         run_dir=root, label=label, compare=None, no_clip=no_clip,
         shots_label=shots_label, all_states=all_states, strict_delta=strict_delta,
     ))
-    if args.api:
+    if eff_api_provider:
         prompt_path = os.path.join(rd(root, label), "prompt.md")
         prompt_text = open(prompt_path, encoding="utf-8").read()
         imgs = [(rel, full) for rel, full in _collect_images(os.path.join(root, "upload", label))]
-        print(f"\ncalling {args.api} vision API ({len(imgs)} image(s))...")
-        reply_text = _call_vision_api(args.api, prompt_text, imgs, args.api_model, args.api_url)
+        print(f"\ncalling {eff_api_provider} vision API ({len(imgs)} image(s))...")
+        reply_text = _call_vision_api(eff_api_provider, prompt_text, imgs, args.api_model, args.api_url)
         reply_file = os.path.join(rd(root, label), "api-reply.txt")
         open(reply_file, "w", encoding="utf-8").write(reply_text)
         cmd_finish(argparse.Namespace(
             run_dir=root, label=label, reply=reply_file, compare=None, clip=False,
-            kept=args.kept, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
+            kept=args.kept, fast=False, api=eff_api_provider, api_model=args.api_model, api_url=args.api_url,
             no_clip=True, all_states=all_states, strict_delta=strict_delta,
         ))
         return
 
+    if eff_reviewer_mode == "subagent":
+        print(_format_subagent_action(root, label, False, eff_subagent_model))
+        return
     print(_format_action(f"{nxt('finish', root, f'{label} --clip')}"))
 
 
@@ -1607,8 +1812,8 @@ def cmd_next(args):
 
 # ---------- 0-token framework-agnostic web preflight & design lint ----------
 
-WEB_EXTS = {".html", ".htm", ".css", ".scss", ".sass", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".astro"}
-WEB_SKIP = {"node_modules", ".next", "dist", "build", "coverage", ".git", ".nuxt", ".output", ".svelte-kit", ".web-hillclimb"}
+WEB_EXTS = {".html", ".htm", ".css", ".scss", ".sass", ".less", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".mdx", ".vue", ".svelte", ".astro"}
+WEB_SKIP = {"node_modules", ".next", "dist", "build", "out", "coverage", ".git", ".nuxt", ".output", ".svelte-kit", "storybook-static", ".web-hillclimb"}
 WEB_THEME_WHITELIST = re.compile(r"theme|tokens|variables|tailwind\.config", re.I)
 
 WEB_LINT_CHECKS = [
@@ -1618,8 +1823,8 @@ WEB_LINT_CHECKS = [
      "Fixed pixel width >= 400px may overflow mobile viewports; prefer max-width / responsive sizing."),
     ("small-text", re.compile(r"font-size\s*:\s*(?:[0-9]|1[0-1])px\b", re.I),
      "Fixed font-size < 12px hurts readability; verify zoom and responsive typography."),
-    ("image-alt", re.compile(r"<img\b(?![^>]*\balt\s*=)[^>]*>", re.I),
-     "<img> appears to lack an alt attribute; add descriptive alt or alt=\"\" for decorative imagery."),
+    ("image-alt", re.compile(r"<(?:img|Image)\b(?![^>]*\balt\s*=)[^>]*>", re.I),
+     "<img> / Next.js <Image> appears to lack an alt attribute; add descriptive alt or alt=\"\" for decorative imagery."),
 ]
 WEB_MOTION_RE = re.compile(r"@keyframes|transition\s*:|animation\s*:", re.I)
 WEB_REDUCED_MOTION_RE = re.compile(r"prefers-reduced-motion|motion-reduce:", re.I)
@@ -1641,9 +1846,10 @@ def _web_files(target):
 
 def cmd_lint(args):
     root = args.run_dir
-    path = getattr(args, "path", None) or "src"
-    if not os.path.exists(path) and path == "src" and os.path.exists("app"):
-        path = "app"
+    # Scan the project root by default so vanilla entry points and Next.js `app/`/`pages/`
+    # are included even when the project has no `src/` directory. Build output and dependencies
+    # are excluded by WEB_SKIP.
+    path = getattr(args, "path", None) or "."
     files = _web_files(path)
     findings = []
     saw_motion = False
@@ -2159,6 +2365,12 @@ def cmd_status(args):
     cfg = config_for(root)
     states_cnt = len(cfg.get("states") or [])
     print(f"{cfg.get('screen')}  |  {', '.join(cfg.get('criteria', []))}  |  budget {cfg.get('rounds')}  |  states {states_cnt}")
+    reviewer_mode = cfg.get("reviewer_mode") or "manual"
+    reviewer_detail = cfg.get("subagent_model") if reviewer_mode == "subagent" else cfg.get("api_provider")
+    print(f"reviewer: {reviewer_mode}" + (f" ({reviewer_detail})" if reviewer_detail else ""))
+    configured_locales = cfg.get("locales") or ([cfg.get("locale")] if cfg.get("locale") else [])
+    if configured_locales:
+        print(f"locales : {', '.join(configured_locales)}")
     rounds = sorted(os.listdir(os.path.join(root, "rounds"))) if os.path.isdir(os.path.join(root, "rounds")) else []
     for label in rounds:
         parts = []
@@ -2198,7 +2410,12 @@ def main():
     s = sub.add_parser("plan"); s.add_argument("run_dir"); s.add_argument("--screen"); s.add_argument("--criteria")
     s.add_argument("--url"); s.add_argument("--wait-selector"); s.add_argument("--viewports")
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes"); s.add_argument("--full-page", action="store_true")
-    s.add_argument("--locale", help="browser locale, e.g. en-US or ar-EG; recorded in manifest.json")
+    s.add_argument("--locale", help="single browser locale, e.g. en-US or ar-EG")
+    s.add_argument("--locales", help="comma-separated browser locales captured in every round, e.g. en-US,ar-EG")
+    s.add_argument("--reviewer-mode", choices=["manual", "api", "subagent"], default="manual",
+                   help="reviewer dispatch: manual fresh chat, api via --api, or isolated subagent")
+    s.add_argument("--subagent-model", help="model for isolated reviewer subagent (e.g. pro, flash, inherit)")
+    s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="vision API provider for reviewer-mode api")
     s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("discover"); s.add_argument("run_dir")
@@ -2215,6 +2432,10 @@ def main():
     s.add_argument("--testid", help="data-testid / data-test / data-cy attribute")
     s.add_argument("--selector", help="CSS selector for the trigger element")
     s.add_argument("--text", help="accessible name / aria-label / visible text")
+    s.add_argument("--pre-click", action="append", metavar="LOCATOR",
+                   help="click a prerequisite before the state trigger; repeat for nested UI (css:, testid:, id:, text:)")
+    s.add_argument("--fill", action="append", metavar="CSS=>TEST_VALUE",
+                   help="fill a field with synthetic fixture data before the trigger; repeatable; password inputs are refused")
     s.add_argument("--viewports", help="optional comma-separated viewports where this state applies (e.g. mobile)")
     s.add_argument("--reset", default="escape", help="how to close state: escape | click_again | click:<css> | reload | none")
     s.add_argument("--wait-ms", type=int, default=500, help="animation settle delay in ms (default: 500)")
@@ -2224,7 +2445,8 @@ def main():
     s.add_argument("--url"); s.add_argument("--wait-selector"); s.add_argument("--viewports")
     s.add_argument("--full-page", action="store_true")
     s.add_argument("--themes", help="comma-separated: light, dark, or light,dark")
-    s.add_argument("--locale", help="browser locale, e.g. en-US; overrides config")
+    s.add_argument("--locale", help="single browser locale, e.g. en-US; overrides config")
+    s.add_argument("--locales", help="comma-separated browser locales, e.g. en-US,ar-EG")
     s.set_defaults(fn=cmd_shots)
 
     s = sub.add_parser("size"); s.add_argument("image"); s.add_argument("max_side", nargs="?", type=int, default=1100)
@@ -2249,16 +2471,20 @@ def main():
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--label"); s.add_argument("--themes")
     s.add_argument("--full-page", action="store_true", help="capture full document instead of viewport")
     s.add_argument("--manual", action="store_true", help="skip Playwright; use images already in shots/<label>/")
-    s.add_argument("--locale", help="browser locale, e.g. en-US; recorded in manifest.json")
+    s.add_argument("--locale", help="single browser locale, e.g. en-US")
+    s.add_argument("--locales", help="comma-separated browser locales, e.g. en-US,ar-EG")
     s.add_argument("--fast", action="store_true", help="blind A/B compare only (rounds >= 1 are compare-only)")
     s.add_argument("--kept", help="kept round to compare against")
     s.add_argument("--strict-delta", action="store_true", help="upload changed captures only without base viewport context")
     s.add_argument("--all-states", action="store_true", help="upload all captures even if unchanged")
     s.add_argument("--no-clip", action="store_true", help="do not copy prompt to clipboard")
-    s.add_argument("--lint-path", help="path the free web design lint scans (default: src)")
+    s.add_argument("--lint-path", help="path the free web design lint scans (default: project root)")
     s.add_argument("--strict", action="store_true", help="abort before capture while lint finds a suspect")
-    s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="optional automated vision API call")
+    s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="automated vision API provider (required for reviewer-mode api)")
     s.add_argument("--api-model"); s.add_argument("--api-url")
+    s.add_argument("--reviewer-mode", choices=["manual", "api", "subagent"],
+                   help="override reviewer dispatch for this run")
+    s.add_argument("--subagent-model", help="isolated reviewer model (e.g. pro, flash, inherit)")
     s.set_defaults(fn=cmd_start)
 
     s = sub.add_parser("finish"); s.add_argument("run_dir"); s.add_argument("label"); s.add_argument("reply", nargs="?")
@@ -2282,7 +2508,7 @@ def main():
     s.set_defaults(fn=cmd_preflight)
 
     s = sub.add_parser("lint"); s.add_argument("run_dir")
-    s.add_argument("--path", help="web source file or directory to scan (default: src)")
+    s.add_argument("--path", help="web source file or directory to scan (default: project root)")
     s.add_argument("--strict", action="store_true", help="exit 1 if any suspect is found")
     s.set_defaults(fn=cmd_lint)
 

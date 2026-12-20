@@ -24,10 +24,11 @@ hc - Web UI hillclimb (framework-agnostic: React, Next.js, Vue, Svelte, vanilla)
 
   hc discover [--url URL] [--viewport desktop] [--limit 25]  discover interactive DOM controls (0 tokens)
   hc state list | add | remove | clear                       manage Modal / Drawer / Dropdown / Tab states
-  hc lint [--path src] [--strict]                            free web design lint (0 tokens), writes lint.json
+  hc lint [--path .] [--strict]                              free web design lint (0 tokens), writes lint.json
   hc preflight <web-path> [--strict]                         0-token static web UI check
   hc start --url http://localhost:3000 --screen "Home" --criteria "hierarchy,responsive,readability"
   hc start                                                   capture viewports + states, write prompt, copy to clipboard
+  hc start --reviewer-mode manual|api|subagent              choose manual, API, or isolated subagent review
   hc start --label final                                     final score, reusing the last kept captures
   hc start --strict-delta | --all-states                     control delta token filter on multi-state rounds
   hc finish 0 <reply>                                        the baseline score
