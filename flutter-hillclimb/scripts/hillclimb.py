@@ -1493,13 +1493,55 @@ def _cleanup_vm_forward(local_port, target=None):
             pass
 
 
+def _wait_for_theme_change_and_settle(target, pre_fp, min_wait=0.25, max_wait=4.0, interval=0.25):
+    """Wait until the screen changes from `pre_fp` (theme repainted) AND stabilizes (2 matching frames).
+
+    Adapts to device/emulator speed: returns fast on quick devices and keeps waiting up to `max_wait`
+    on slow ones so dark/light captures are never taken mid-transition or before the repaint lands.
+    Returns (changed: bool, settled_bytes: bytes | None).
+    """
+    start = time.monotonic()
+    deadline = start + max(min_wait, max_wait)
+    if min_wait > 0:
+        time.sleep(min_wait)
+    changed = False
+    prev_bytes = None
+    prev_fp = None
+    while True:
+        cur_bytes = _adb_screencap(target)
+        cur_fp = _content_fingerprint(cur_bytes) if cur_bytes else None
+        if not changed:
+            if cur_fp is not None and cur_fp != pre_fp:
+                changed = True
+                prev_bytes, prev_fp = cur_bytes, cur_fp
+        else:
+            if cur_fp == prev_fp:
+                return True, cur_bytes
+            prev_bytes, prev_fp = cur_bytes, cur_fp
+        if time.monotonic() >= deadline:
+            return changed, prev_bytes or cur_bytes
+        time.sleep(interval)
+
+
 def _switch_app_theme(target, theme, vm_base=None):
-    """Switch app theme: tries in-app `ext.hillclimb.setTheme` first, falls back to Android `uimode`."""
+    """Switch app theme: tries in-app `ext.hillclimb.setTheme` first, falls back to Android `uimode`.
+
+    Uses adaptive visual-settle polling instead of a fixed sleep so slow emulators/screens finish
+    repainting before capture.
+    """
+    pre_bytes = _adb_screencap(target)
+    pre_fp = _content_fingerprint(pre_bytes) if pre_bytes else None
     if vm_base and _vm_service_call_extension(vm_base, "ext.hillclimb.setTheme", {"mode": theme}):
-        time.sleep(0.45)
+        if pre_fp is not None:
+            _wait_for_theme_change_and_settle(target, pre_fp, min_wait=0.25, max_wait=4.0, interval=0.25)
+        else:
+            time.sleep(0.45)
         return "vm-extension"
     adb(["shell", "cmd", "uimode", "night", "yes" if theme == "dark" else "no"], target)
-    time.sleep(1.2)
+    if pre_fp is not None:
+        _wait_for_theme_change_and_settle(target, pre_fp, min_wait=0.5, max_wait=4.5, interval=0.25)
+    else:
+        time.sleep(1.2)
     return "uimode"
 
 
@@ -1933,6 +1975,60 @@ def cmd_nav(args):
             _cleanup_vm_forward(vm_port, target)
 
 
+def _find_dart_bin():
+    """Find dart executable on PATH or common Flutter SDK locations (0 tokens)."""
+    found = shutil.which("dart") or shutil.which("dart.bat")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    candidates = [
+        r"C:\src\flutter\bin\dart.bat",
+        r"C:\flutter\bin\dart.bat",
+        r"C:\tools\flutter\bin\dart.bat",
+        os.path.join(home, "flutter", "bin", "dart.bat"),
+        os.path.join(home, "flutter", "bin", "dart"),
+        os.path.join(home, "fvm", "default", "bin", "dart"),
+        "/opt/homebrew/bin/dart",
+        "/usr/local/bin/dart",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _analyze_modified_dart_files():
+    """Run targeted 0-token `dart analyze` on git-modified .dart files."""
+    try:
+        diff = subprocess.run(
+            ["git", "diff", "--name-only", "--", "*.dart"],
+            capture_output=True, text=True, timeout=10,
+        )
+        files = [f.strip() for f in diff.stdout.splitlines() if f.strip() and os.path.isfile(f.strip())]
+    except Exception:
+        return ""
+    if not files:
+        return ""
+    dart_bin = _find_dart_bin()
+    if not dart_bin:
+        return f"modified dart files ({len(files)}): {', '.join(files[:8])} (dart not found on PATH to auto-analyze)"
+    try:
+        res = subprocess.run(
+            [dart_bin, "analyze", "--no-fatal-infos", *files],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception as exc:
+        return f"auto-analyze skipped ({exc})"
+    lines = [
+        ln.strip() for ln in (res.stdout + "\n" + res.stderr).splitlines()
+        if any(tag in ln for tag in ("error -", "warning -", "error •", "warning •"))
+    ]
+    if lines:
+        summary = "\n  ".join(lines[:15])
+        return f"ANALYZER_PROBLEMS ({len(lines)} issue(s) in {len(files)} modified file(s)):\n  {summary}\nACTION: fix these problems in the modified files and retry `hc reload` before asking the user."
+    return f"auto-analyze clean on {len(files)} modified file(s); no Dart errors found."
+
+
 def cmd_reload(args):
     """Trigger Hot Reload / Hot Restart according to reload_method and optionally return to the screen."""
     root = args.run_dir
@@ -1967,9 +2063,13 @@ def cmd_reload(args):
             action_name = "Hot Restart" if want_restart else "Hot Reload"
             print(f"triggered {action_name} + host recompile via DDS `{detail}` (0 tokens)")
         else:
+            diag = _analyze_modified_dart_files()
+            if diag:
+                print(diag, file=sys.stderr)
             die(
                 f"DDS reload failed ({detail}). "
-                "If you restarted Run and Debug, pass the new Debug Console URL with --vm-service-uri."
+                "Fix any ANALYZER_PROBLEMS above and retry `hc reload` first. "
+                "Only if analyze is clean and reload still fails, pass the new Debug Console URL with --vm-service-uri."
             )
     else:
         key = "R" if want_restart else "r"

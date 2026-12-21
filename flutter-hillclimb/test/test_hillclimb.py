@@ -770,6 +770,8 @@ class M11InteractiveCaptureMock(Fixture):
 
         with mock.patch.object(hc, "adb", side_effect=fake_adb), \
              mock.patch.object(hc, "_adb_dump_ui_xml", return_value=SAMPLE_FLUTTER_XML), \
+             mock.patch.object(hc, "_switch_app_theme", return_value="uimode"), \
+             mock.patch.object(hc, "_wait_until_settled", side_effect=lambda dev=None, **kw: next(caps)), \
              mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(caps)), \
              mock.patch.object(hc.time, "sleep", return_value=None):
             hc._capture_interactive_states(states, "emulator-5554", "light", "light", theme_dir, 1080, 2400, base_fp, taken)
@@ -840,6 +842,8 @@ class M12ExactScroll(Fixture):
              mock.patch.object(hc, "adb", return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")), \
              mock.patch.object(hc, "_adb_size", return_value=(1080, 2400)), \
              mock.patch.object(hc, "_try_adb_dump_ui_xml", return_value=(SCROLLABLE_FLUTTER_XML, None)), \
+             mock.patch.object(hc, "_switch_app_theme", return_value="uimode"), \
+             mock.patch.object(hc, "_wait_until_settled", side_effect=lambda dev=None, **kw: next(caps)), \
              mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(caps)), \
              mock.patch.object(hc.time, "sleep", return_value=None):
             hc._capture_for_device(
@@ -1001,6 +1005,7 @@ class M13SmartCaptureGuards(Fixture):
 
         # Case 1: VM extension registered -> switches in-app without calling uimode
         with mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_screencap", return_value=b""), \
              mock.patch.object(hc, "_vm_service_call_extension", return_value=True) as mock_vm, \
              mock.patch.object(hc.time, "sleep", return_value=None):
             src = hc._switch_app_theme("device-1", "dark", vm_base="http://127.0.0.1:9999/tok/")
@@ -1010,11 +1015,57 @@ class M13SmartCaptureGuards(Fixture):
 
         # Case 2: Extension not registered (new project without the 5 lines) -> graceful fallback to uimode
         with mock.patch.object(hc, "adb", side_effect=fake_adb), \
+             mock.patch.object(hc, "_adb_screencap", return_value=b""), \
              mock.patch.object(hc, "_vm_service_call_extension", return_value=False), \
              mock.patch.object(hc.time, "sleep", return_value=None):
             src2 = hc._switch_app_theme("device-1", "dark", vm_base="http://127.0.0.1:9999/tok/")
         self.assertEqual(src2, "uimode")
         self.assertIn(["shell", "cmd", "uimode", "night", "yes"], adb_calls)
+
+    def test_wait_for_theme_change_and_settle_waits_for_repaint_and_animation(self):
+        light = png_bytes((240, 240, 240))
+        mid = png_bytes((120, 120, 120))
+        dark = png_bytes((20, 20, 20))
+        pre_fp = hc._content_fingerprint(light)
+        # Slow device: still light -> mid transition -> dark -> dark (settled)
+        seq = iter([light, light, mid, dark, dark])
+        with mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(seq)), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            changed, settled = hc._wait_for_theme_change_and_settle(
+                "dev", pre_fp, min_wait=0.0, max_wait=5.0, interval=0.01
+            )
+        self.assertTrue(changed)
+        self.assertEqual(settled, dark)
+
+    def test_wait_for_theme_change_and_settle_returns_false_on_timeout_without_change(self):
+        light = png_bytes((240, 240, 240))
+        pre_fp = hc._content_fingerprint(light)
+        clock = [0.0]
+
+        def fake_monotonic():
+            clock[0] += 0.5
+            return clock[0]
+
+        with mock.patch.object(hc, "_adb_screencap", return_value=light), \
+             mock.patch.object(hc.time, "monotonic", side_effect=fake_monotonic), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            changed, settled = hc._wait_for_theme_change_and_settle(
+                "dev", pre_fp, min_wait=0.0, max_wait=1.0, interval=0.01
+            )
+        self.assertFalse(changed)
+        self.assertEqual(settled, light)
+
+    def test_switch_app_theme_waits_adaptively_when_screencap_present(self):
+        light = png_bytes((240, 240, 240))
+        dark = png_bytes((20, 20, 20))
+        seq = iter([light, light, dark, dark])
+        with mock.patch.object(hc, "_adb_screencap", side_effect=lambda dev=None: next(seq)) as mock_cap, \
+             mock.patch.object(hc, "_vm_service_call_extension", return_value=True), \
+             mock.patch.object(hc.time, "sleep", return_value=None):
+            src = hc._switch_app_theme("device-1", "dark", vm_base="http://127.0.0.1:9999/tok/")
+        self.assertEqual(src, "vm-extension")
+        # 1 pre-switch + 1 still-light + 2 matching dark frames
+        self.assertEqual(mock_cap.call_count, 4)
 
     def test_preflight_flags_missing_theme_hook_only_until_registered(self):
         app_dir = os.path.join(self.tmp, "app_pkg")
