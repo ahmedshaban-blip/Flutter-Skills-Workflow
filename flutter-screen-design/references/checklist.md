@@ -47,6 +47,9 @@ Run every group. Anything unchecked is either fixed or reported as a known gap, 
 - [ ] With reduced motion on, every state change still lands, only travel and stagger are dropped.
 - [ ] No looping animation except an indeterminate loader, and it stops when content arrives.
 - [ ] Custom route transitions return the child unchanged under reduced motion.
+- [ ] Reduced motion behaviour is stated per interaction in its owning reference.
+- [ ] Splash total timeline respects the mode cap (900 / 1400 / 1900 ms).
+- [ ] No looping animation runs outside an indeterminate loader or an explicitly named ambient effect.
 
 ## E. Performance
 
@@ -88,3 +91,35 @@ Run every group. Anything unchecked is either fixed or reported as a known gap, 
 - [ ] A short screen recording or GIF of the motion, if motion was part of the request.
 - [ ] The report names: screen, mode, tokens used, tokens asked for, motion per interaction, what was verified, what was not.
 - [ ] Known gaps stated plainly, without softening.
+
+## I. Gestures and drag
+
+- [ ] Dragging tracks the pointer 1:1 with zero duration; release uses the mode spring with release velocity.
+- [ ] `TransformationController` is disposed and max zoom stays within `MotionSpec.zoomMax` (2.5 / 3 / 4).
+- [ ] `ReorderableListView` clamps target index in `onReorder` and keeps drag affordance wiggle to one shot.
+
+## J. Splash and brand reveal
+
+- [ ] Total splash stays within 900 / 1400 / 1900 ms and honours minimum display time (600 / 800 / 1000 ms).
+- [ ] Tap after 400 ms skips to the end; ready-timeout at 2000 ms switches to the app's own loading state.
+- [ ] Splash reduced motion is a single 100 ms fade of the final composition, under 200 ms total.
+- [ ] Windows desktop sets the native window background colour to match the splash background.
+
+## K. Desktop
+
+- [ ] Window resize reflows instantaneously during drag and settles once in `Move` after drag ends.
+- [ ] Keyboard focus ring appears within `Exit` duration at 2 px width and 2 px offset, never travelling.
+- [ ] OS-drawn surfaces (tray menu, share sheet, separate OS windows) are not faked with Flutter transitions.
+
+## L. Accessibility and safety
+
+- [ ] Screen reader focus uses no travel and `ExcludeSemantics` wraps decorative motion.
+- [ ] Switch access and D-pad targets never move under focus or auto-advance while scanning.
+- [ ] Parallax (max 48 px) and zoom (max 4x) never run together; no flashing exceeds 3 flashes per second.
+- [ ] Reduced transparency swaps `BackdropFilter` for a solid tint; high contrast thickens hairlines to 1.5 px.
+
+## M. Systems and documentation
+
+- [ ] New tokens live in `MotionSpec` with calm, medium and bold consts, `copyWith`, and `lerp`.
+- [ ] Widget tests assert a mid-animation frame with `pump(Duration)`, not only `pumpAndSettle`.
+- [ ] Any added package is in the approved dependency list with its one-line justification.

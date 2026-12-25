@@ -22,6 +22,11 @@ Motion is only finished when it holds the frame budget. Target: build + raster u
 | Do not build an `AnimationController` in `build` | Recreated on every rebuild; old one leaks | `AnimationController(vsync: this)` outside `initState` |
 | Prefer `Transform.scale` over `SizedBox` growth for visual pops | Paint-only | Scale with `alignment` set so the anchor does not jump |
 | Text: don't animate `TextStyle` on long text | Relayout + re-shape every frame | `AnimatedDefaultTextStyle` on a paragraph, use fade instead |
+| Keep `ImageFiltered` and `BackdropFilter` off moving content | Re-blurs the backing layer every frame | `ImageFiltered` or `BackdropFilter` inside a scrolling list or `Hero` |
+| Budget `FragmentShader` to one static or bounded surface | Shader uniforms run on the raster thread per pixel | Full-screen `FragmentShader` animating behind interactive widgets |
+| Isolate video textures with `RepaintBoundary` | Video frames decode on an external texture each vsync | Controls rebuilding the `VideoPlayer` widget on every opacity tick |
+| Draw particles or waveforms in one `CustomPainter` | One paint pass beats dozens of widget layers | One `AnimatedContainer` per bar or particle |
+| Limit per-glyph text animation to 8 glyphs maximum | Each glyph adds a span or `TextPainter` layout | Splitting a sentence or Arabic word into per-glyph widgets |
 
 Implicit vs explicit:
 
@@ -38,6 +43,9 @@ Every one of these must be disposed or cancelled:
 - `StreamSubscription`, `Timer`, `AnimationStatusListener` you added, `WidgetsBindingObserver`
 - `ChangeNotifier` / `ValueNotifier` you created
 - `Bloc` / `Cubit` provided locally (`BlocProvider(create:)` closes it; `BlocProvider.value` does not, close the owner)
+- `Ticker` created for a particle or waveform loop
+- `StreamSubscription` from an audio or level source
+- `TransformationController`
 
 Plus:
 

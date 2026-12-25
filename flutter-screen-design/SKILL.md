@@ -1,6 +1,6 @@
 ---
-name: flutter-screen-design
-description: Design and build distinctive, professional Flutter screens with deliberate motion, in three intensity modes (calm, medium, bold). Use when asked to design, restyle, or animate a Flutter screen, dialog, sheet, list, or flow; when the UI looks generic or "AI generated"; or when a screen needs transitions, micro-interactions, or a professional polish pass. Reads the project's existing colour, type, spacing and radius tokens before designing anything, asks at most five questions when they are missing instead of inventing them, and keeps motion at 60fps and leak-free.
+name: flutter-motion-design
+description: Design and build distinctive, professional Flutter screens with deliberate motion, in three intensity modes (calm, medium, bold). Use when asked to design, restyle, or animate a Flutter screen, dialog, sheet, list, gesture, navigation transition, reveal, media, data display, overlay, scroll, splash, desktop interaction, or accessibility flow; when the UI looks generic or "AI generated"; or when a screen needs transitions, micro-interactions, or a motion audit. Reads existing tokens first, asks at most five questions when missing, and keeps motion at 60fps and leak-free.
 ---
 
 # Flutter Screen Design
@@ -15,6 +15,8 @@ A working method for building Flutter UI that looks designed by a person, not ge
 - Reviewing a screen before delivery for design, motion and performance problems.
 
 Do not use it for pure logic, data, or infrastructure work.
+
+This skill is for Flutter apps on iOS, Android, web, macOS, Windows and Linux. It does not cover visionOS or spatial computing, watchOS, Android home-screen widgets, Live Activities or Apple TV, because Flutter has no runtime on those surfaces. Where a technique needs an OS-drawn surface, the reference says so.
 
 ## Non-negotiables
 
@@ -45,7 +47,7 @@ Do not use it for pure logic, data, or infrastructure work.
 
 Wait for the user's pick (or use their default if they already specified one) before implementing motion. On launch/first-frame screens (like Splash), always start the `AnimationController` inside `WidgetsBinding.instance.addPostFrameCallback` so native splash / image decoding never swallows the opening frames.
 
-**4. Decide motion per interaction.** Use the decision table in `references/motion.md`: screen transition, list enter, dialog, sheet, expand/collapse, loading, success, error, state change, drag and snap. Take durations, curves, distances and stagger from the mode column, and from motion tokens if the app already has them.
+**4. Decide motion per interaction.** Use the decision table in `references/motion.md`: screen transition, list enter, dialog, sheet, expand/collapse, loading, success, error, state change, drag and snap. Take durations, curves, distances and stagger from the mode column, and from motion tokens if the app already has them. Pick the row from the owning reference file in the reference table below.
 
 **5. Build.** Compose from the project's own components where they exist. Implicit animation for one property changing; explicit controller for orchestration, stagger, or interruptible gestures. Rules: `references/performance.md`.
 
@@ -78,6 +80,22 @@ Full numbers per interaction: `references/motion.md`.
 | `references/motion.md` | Interaction → motion decision table, per-mode numbers, curves, springs, stagger, reduced motion, motion tokens |
 | `references/performance.md` | 60fps rules, leak rules, what to inspect before saying done |
 | `references/checklist.md` | Pre-delivery checklist: architecture, design, motion, performance, a11y, delivery |
+| `references/coverage.md` | Inventory map from interaction to owning file |
+| `references/gestures.md` | Pinch, drag reorder, sliders, knobs, drag confirm |
+| `references/navigation.md` | Material Motion, predictive back, tabs, steppers, carousels |
+| `references/reveals.md` | Circular reveal, wipes, 3D flip, paths, shaders |
+| `references/media.md` | Thumbnails, image fades, video controls, waveforms, Lottie |
+| `references/data-display.md` | Odometer, charts, countdowns, live tickers, sync states |
+| `references/overlays.md` | Snackbars, toasts, tooltips, popovers, menus, coach marks |
+| `references/scroll.md` | Scroll physics, reveals, parallax, pull-to-refresh, FLIP |
+| `references/brand-reveal.md` | Splash choreography, logo reveals, wordmarks, Windows startup |
+| `references/desktop.md` | Hover, focus rings, window resize, tray, drops |
+| `references/haptics-and-sound.md` | Haptic taxonomy, system sounds, platform guards |
+| `references/principles.md` | Nine animation principles with Flutter expressions |
+| `references/technique.md` | Technique catalogue from physics to procedural backgrounds |
+| `references/accessibility.md` | Screen readers, switch access, D-pad, vestibular safety |
+| `references/systems.md` | Motion tokens, choreography tables, platform norms, tests |
+| `references/method.md` | Figma conversion, motion specs, audits, AE export |
 
 ## Quick anti-slop rules
 

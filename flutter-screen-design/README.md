@@ -21,6 +21,22 @@ flutter-screen-design/
     ├── motion.md                # interaction → motion decision table, per-mode numbers, curves, springs, tokens
     ├── performance.md           # 60fps rules, leak rules, what to inspect before saying done
     └── checklist.md             # pre-delivery checklist across design, motion, performance, code rules
+    ├── coverage.md              # inventory map from every interaction to its owning reference and row
+    ├── gestures.md              # pinch and zoom, drag reorder, sliders, knobs, drag-to-confirm
+    ├── navigation.md            # Material Motion, predictive back, iOS swipe-back, tabs, steppers, carousels
+    ├── reveals.md               # circular reveal, clip-path wipe, 3D flip, AnimatedIcon, SVG paths
+    ├── media.md                 # image open, fades, blur-up, video controls, waveforms, Rive and Lottie
+    ├── data-display.md          # number odometer, charts, countdown, live ticker, sync and offline indicators
+    ├── overlays.md              # snackbar, toast, tooltip, popover, menu, FAB morph, coach marks
+    ├── scroll.md                # scroll physics, scroll reveals, parallax, pull-to-refresh, FLIP reflow
+    ├── brand-reveal.md          # splash choreography, logo reveals, wordmarks, Windows first frame
+    ├── desktop.md               # hover, keyboard focus, window resize, tray, shell transitions, file drop
+    ├── haptics-and-sound.md     # haptic taxonomy, sound events, platform guards
+    ├── principles.md            # nine animation principles with Flutter expressions and failure modes
+    ├── technique.md             # technique catalogue: physics, curves, clips, transforms, shaders, particles
+    ├── accessibility.md         # screen readers, switch access, D-pad, vestibular safety, flashing, contrast
+    ├── systems.md               # motion tokens, choreography tables, platform conventions, pump and golden tests
+    └── method.md                # Figma Smart Animate to code, motion spec, audit, After Effects export
 ```
 
 ## Install
@@ -112,6 +128,14 @@ What the agent does: one hero moment, 320 ms `easeOutQuint` transitions with 55 
 **Arabic prompt**
 
 > استخدم skill `flutter-screen-design` على شاشة الإعدادات، ووضع الحركة كالم. اقرأ الثيم الأول واسألني قبل ما تخترع أي لون أو مقاس.
+
+**Splash reveal (bold)**
+
+> Use `flutter-motion-design` in bold mode for the splash screen: logo path draw, wordmark baseline clip, hero exit into the home header, under 1900 ms total, tap after 400 ms to skip.
+
+**Reorderable list with spring (medium)**
+
+> Use `flutter-motion-design` in medium mode for the queue screen: `ReorderableListView.builder`, lift scale 1.04, spring settle (240 / 26) using release velocity, reduced motion instant swap.
 
 ## Changing the default mode
 

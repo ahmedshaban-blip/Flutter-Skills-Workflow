@@ -121,3 +121,10 @@ Treat these as requirements, not preferences to weigh.
 ## 8. Handing the sheet to the design step
 
 Once the sheet is filled, the design step consumes it and nothing else: every colour, size, radius and font in the new screen traces back to a row. If a value cannot be traced, it is either a question already asked or a bug.
+
+## 9. Motion tokens and light/dark token pairs
+
+- Check for `MotionSpec` or any `ThemeExtension` carrying `Duration` or `Curve` fields during step 1.
+- Record light and dark colour pairs side by side when the app supports both themes: `surface`, `onSurface`, `outlineVariant`, `primary`, and scrim alpha.
+- Keep contrast at 4.5:1 for body text and 3:1 for large text in both themes before adding any theme transition.
+- Do not add a second token file for dark mode; pair every surface and hairline token in the existing `ThemeData` or `ThemeExtension`.

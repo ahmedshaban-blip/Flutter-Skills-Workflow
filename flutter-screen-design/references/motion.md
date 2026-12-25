@@ -31,6 +31,26 @@ Durations below are for the **mode** the screen was designed in. Take them from 
 
 Caps that hold in every mode: one enter sequence finishes within 450 ms (calm/fast) / 950 ms (medium) / 1400 ms (bold/slow). Nothing loops forever except an indeterminate loader, and it stops the moment content arrives.
 
+## 1.1 Where each interaction lives
+
+| Area | File | Interactions |
+|---|---|---|
+| Gestures | `references/gestures.md` | Pinch and zoom, Drag to reorder list, Drag to reorder grid, Reorder placeholder and spring settle, Drag affordance wiggle, Slider drag, Knob and dial, Drag to confirm |
+| Navigation | `references/navigation.md` | Container transform, Shared axis X, Shared axis Y, Shared axis Z, Fade through, Tab content transition, Bottom nav content transition, Page indicator, Carousel, Theme transition, Predictive back, iOS swipe back, Stepper and wizard |
+| Reveals | `references/reveals.md` | Circular reveal, Clip-path wipe, 3D flip, AnimatedIcon, SVG path drawing |
+| Media | `references/media.md` | Image open from thumbnail, Audio waveform, Microphone level pulse, Image fade in, Blur up, Rive state machine, Lottie one-shot, Lottie loop, Video controls show and hide |
+| Data display | `references/data-display.md` | Number odometer, Chart draw in, Chart morph on data change, Countdown, Live data ticker, Sync indicator, Offline indicator |
+| Overlays | `references/overlays.md` | Snackbar, Toast, Tooltip, Popover, Menu, FAB morph, Extended FAB, Attention nudge, Coach marks and spotlight, FAB with snackbar |
+| Scroll | `references/scroll.md` | Pull to refresh, Scroll physics, Scroll reveal, Parallax, FLIP and reflow |
+| Brand reveal | `references/brand-reveal.md` | Logo path draw, Logo assemble from parts, Logo mask reveal, Logo wipe reveal, Logo shine sweep, Logo scale-in and settle, Logo blur to sharp, Logo rotation, Logo Y-axis flip, Logo glow pulse, Logo layered parallax, Logo as loading indicator, Wordmark per-glyph stagger, Wordmark baseline clip, Wordmark tracking-in, Wordmark typewriter, Wordmark fade rise tilt, Wordmark underline draw, Splash staged timeline, Splash exit to header, Logo as Hero, Splash minimum display and early cancel, Logo throb, Splash reduced motion, Splash on Windows desktop, Splash sound and haptic |
+| Desktop | `references/desktop.md` | Window resize, Keyboard focus ring, Hover and cursor, Share sheet and cross-app drop, Tray and floating widget, Shell window and tab transition, File drop onto window |
+| Haptics and sound | `references/haptics-and-sound.md` | Haptic: selection, Haptic: light, Haptic: medium, Haptic: heavy, Haptic: success, Haptic: error, Sound: tap, Sound: success, Sound: error |
+| Principles | `references/principles.md` | Anticipation, Squash and stretch, Follow-through, Arcs, Slow in and slow out, Timing and spacing, Exaggeration, Secondary action, Staging |
+| Technique | `references/technique.md` | Implicit animation, Explicit animation, Spring, Friction, Gravity, Momentum and fling, Curve selection, Stagger and choreography, Layout animation (FLIP), Clip mask wipe, 2D and 3D transforms, Path draw and shape morph, Shaders and fragment effects, Particles, Animation assets, Text motion, Image motion, Procedural background |
+| Accessibility | `references/accessibility.md` | Screen reader focus, Switch access focus, D-pad focus, Vestibular safety, Photosensitive flashing, Reduced transparency, High contrast |
+| Systems | `references/systems.md` | Motion tokens, Choreography table, Platform conventions, Motion audit table, Motion test with pump, Golden test for motion, Figma to code handoff |
+| Method | `references/method.md` | Figma Smart Animate to code, Motion spec document, Motion audit, Did the motion help, After Effects export |
+
 ## 2. Picking motion for the page
 
 Match motion to what the screen is for, then apply the mode.
@@ -122,6 +142,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
     required this.scaleFrom,
     required this.stagger,
     required this.maxStaggered,
+    required this.zoomMax,
+    required this.reveal,
+    required this.flip,
+    required this.splashTotal,
+    required this.splashMinDisplay,
+    required this.loopPeriod,
+    required this.glyphStagger,
+    required this.parallaxFactor,
   });
 
   final Duration enter;
@@ -133,6 +161,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
   final double scaleFrom;
   final Duration stagger;
   final int maxStaggered;
+  final double zoomMax;
+  final Duration reveal;
+  final Duration flip;
+  final Duration splashTotal;
+  final Duration splashMinDisplay;
+  final Duration loopPeriod;
+  final Duration glyphStagger;
+  final double parallaxFactor;
 
   static const calm = MotionSpec(
     enter: Duration(milliseconds: 250),
@@ -144,6 +180,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
     scaleFrom: 0.96,
     stagger: Duration.zero,
     maxStaggered: 1,
+    zoomMax: 2.5,
+    reveal: Duration(milliseconds: 375),
+    flip: Duration(milliseconds: 375),
+    splashTotal: Duration(milliseconds: 900),
+    splashMinDisplay: Duration(milliseconds: 600),
+    loopPeriod: Duration(milliseconds: 1400),
+    glyphStagger: Duration(milliseconds: 20),
+    parallaxFactor: 0,
   );
 
   static const medium = MotionSpec(
@@ -156,6 +200,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
     scaleFrom: 0.92,
     stagger: Duration(milliseconds: 35),
     maxStaggered: 5,
+    zoomMax: 3,
+    reveal: Duration(milliseconds: 900),
+    flip: Duration(milliseconds: 600),
+    splashTotal: Duration(milliseconds: 1400),
+    splashMinDisplay: Duration(milliseconds: 800),
+    loopPeriod: Duration(milliseconds: 1400),
+    glyphStagger: Duration(milliseconds: 20),
+    parallaxFactor: 0.15,
   );
 
   static const bold = MotionSpec(
@@ -168,6 +220,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
     scaleFrom: 0.85,
     stagger: Duration(milliseconds: 55),
     maxStaggered: 6,
+    zoomMax: 4,
+    reveal: Duration(milliseconds: 1400),
+    flip: Duration(milliseconds: 950),
+    splashTotal: Duration(milliseconds: 1900),
+    splashMinDisplay: Duration(milliseconds: 1000),
+    loopPeriod: Duration(milliseconds: 1400),
+    glyphStagger: Duration(milliseconds: 20),
+    parallaxFactor: 0.3,
   );
 
   @override
@@ -181,6 +241,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
     double? scaleFrom,
     Duration? stagger,
     int? maxStaggered,
+    double? zoomMax,
+    Duration? reveal,
+    Duration? flip,
+    Duration? splashTotal,
+    Duration? splashMinDisplay,
+    Duration? loopPeriod,
+    Duration? glyphStagger,
+    double? parallaxFactor,
   }) {
     return MotionSpec(
       enter: enter ?? this.enter,
@@ -192,6 +260,14 @@ class MotionSpec extends ThemeExtension<MotionSpec> {
       scaleFrom: scaleFrom ?? this.scaleFrom,
       stagger: stagger ?? this.stagger,
       maxStaggered: maxStaggered ?? this.maxStaggered,
+      zoomMax: zoomMax ?? this.zoomMax,
+      reveal: reveal ?? this.reveal,
+      flip: flip ?? this.flip,
+      splashTotal: splashTotal ?? this.splashTotal,
+      splashMinDisplay: splashMinDisplay ?? this.splashMinDisplay,
+      loopPeriod: loopPeriod ?? this.loopPeriod,
+      glyphStagger: glyphStagger ?? this.glyphStagger,
+      parallaxFactor: parallaxFactor ?? this.parallaxFactor,
     );
   }
 
@@ -226,6 +302,7 @@ Duration motionDuration(BuildContext context, Duration d) {
 - `PageRouteBuilder` and custom route transitions do **not** honour the flag automatically, check it inside `transitionsBuilder` and return the child unchanged.
 - Also respect `MediaQuery.of(context).accessibleNavigation` for auto-playing carousels and long decorative loops.
 - Indeterminate loaders may keep a static indicator instead of a spinner when reduced motion is on.
+- Every new reference file states its own reduced-motion behaviour in its Rules section, and the gate stays this one.
 
 ## 8. Never
 
@@ -237,3 +314,6 @@ Duration motionDuration(BuildContext context, Duration d) {
 - Use `Curves.elasticOut` on a button, a checkbox, or anything the user must hit precisely.
 - Loop a decorative animation behind content, especially with a `BackdropFilter`.
 - Leave an animation running when the route is not visible (Flutter's `TickerMode` handles controller tickers, but hand-built `Ticker`s and `Timer`s do not).
+- Mix a `SpringSimulation` and `Curves.easeOutBack` inside one animation sequence.
+- Ship a flashing animation above 3 flashes per second or a full-screen white flash.
+- Hardcode a duration literal in a widget when `MotionSpec` already defines the token.
