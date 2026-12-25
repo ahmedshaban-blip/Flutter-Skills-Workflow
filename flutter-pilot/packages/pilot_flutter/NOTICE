@@ -1,0 +1,38 @@
+pilot_flutter
+=============
+
+This package is a modified fork of marionette_flutter 1.1.0 by LeanCode.
+
+  Upstream: https://github.com/leancodepl/marionette_mcp
+  Upstream package: https://pub.dev/packages/marionette_flutter
+  Upstream version forked: 1.1.0
+  Upstream licence: Apache License 2.0 (see LICENSE in this folder)
+
+What changed in the fork:
+
+- The package is renamed pilot_flutter, and the Dart API is renamed with it
+  (MarionetteBinding -> PilotBinding, MarionetteConfiguration ->
+  PilotConfiguration, MarionetteBindingMixin -> PilotBindingMixin,
+  MarionetteDeviceConfig -> PilotDeviceConfig, and so on).
+- File names, imports and doc comments follow the same rename.
+- pubspec.yaml: new name, description, homepage and repository, publish_to
+  none, and the monorepo-only `resolution: workspace` line removed.
+- Upstream's `test/` and `example/` are vendored with the same rename (six
+  test files renamed, imports and identifiers converted; the example's
+  `name: counter` and its platform identifiers are untouched). Upstream's
+  `example/pubspec.lock` was dropped because it pinned the old package name;
+  `flutter pub get` regenerates it.
+- dev_dependencies restored (flutter_test, test) so `flutter test` runs the
+  vendored suite.
+
+What did NOT change, on purpose:
+
+- The VM service extension names are still ext.flutter.marionette.*, and the
+  request and response wire format is untouched, so the upstream
+  `marionette_cli` drives this package exactly as it drives the original.
+- The upstream UI-library integration packages (marionette_material,
+  marionette_cupertino) are NOT forked: they extend MarionetteConfiguration,
+  so they do not apply to this package. An app that imports material_ui or
+  cupertino_ui needs the same rename applied to them first.
+
+LeanCode is not affiliated with this fork and does not support it.

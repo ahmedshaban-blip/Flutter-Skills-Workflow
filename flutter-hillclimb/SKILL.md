@@ -59,11 +59,20 @@ hc state add "save-sheet" --tap "Save|حفظ" --reset back                      
 
 **Interactive state safety & reliability (enforced at 0 tokens):** `--pre-tap` works for **any** nested UI (sheets, dialogs, drawers, popup menus, tabs, sub-screens) and accepts `rel:X,Y`, `X,Y`, `#N`, or multi-locale `|` aliases (`"Save|حفظ"`). Relative coordinates mirror automatically across LTR/RTL locales, frames wait until visually settled (preventing blank async PDF/animation captures), unchanged taps retry once and skip fake captures, `back:N` stops early as soon as the base screen returns, and a failed reset aborts remaining states so wrong screens are never tapped. For buttons whose label matches a destructive keyword (`Delete`, `Logout`, `Sign Out`, `حذف`, `خروج`), `hc state add` **blocks** `--reset none` / `--reset tap_again` and requires a safe dismiss (`--reset back`, `--reset back:2`, or `--reset "tap:Cancel"`). Always confirm the button opens a confirmation dialog/sheet first — never automate a direct delete/logout action.
 
-**Transient / auto-navigating screens (e.g. `SplashScreen`):** `hc preflight` flags timed navigation with `[transient-screen]`. Guard the navigation with a compile-time define that compiles out in release builds:
-```dart
-if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;
-```
-Then run with `flutter run --dart-define=HILLCLIMB_HOLD=true` during the climb so the screen stays frozen for clean capture with zero manual code edits or reverts.
+**Transient / auto-navigating screens (any screen that navigates away on a timer, countdown, or animation completion — e.g. splash, intro, OTP redirect, or success screen):** `hc preflight` flags timed navigation with `[transient-screen]`. Always detect this before capturing the baseline and hold the screen frozen using whichever path fits the active session:
+1. **Active normal session (default — zero restart from IDE, works without `--dart-define`):**
+   - Temporarily guard the timed navigation callback inside the target screen (with `package:flutter/foundation.dart`):
+     ```dart
+     if (kDebugMode) return; // hillclimb: temporary hold — remove after climb
+     ```
+   - Push the change with **`hc reload` first** (`reloadSources`, compiles the new guard into the running session), **then** run **`hc reload --restart`** (`hotRestart`) so the screen restarts into the held state. (Always run both in that order — calling `hotRestart` alone can restart the previously compiled kernel without the guard. If the target screen is not the app's `initialRoute`, navigate back to it via `hook` or `nav-steps` after restart.)
+   - Always inspect the captured baseline image before sending it to the reviewer to confirm the held screen (and not the destination route) is actually shown.
+   - **Mandatory cleanup:** Immediately after the final round (or if the climb stops early), remove the temporary `if (kDebugMode) return;` line and any unused `foundation.dart` import, then run `hc reload` once so timed navigation works normally again.
+2. **Fresh `flutter-run` launch (optional zero-revert path):** guard the navigation with a compile-time define that compiles out in release builds:
+   ```dart
+   if (const bool.fromEnvironment('HILLCLIMB_HOLD')) return;
+   ```
+   Then launch with `flutter run --dart-define=HILLCLIMB_HOLD=true` during the climb so the screen stays frozen with zero code reverts needed afterward.
 
 **In-app theme, locale & generic return-to-screen hooks (0 tokens, works on any Flutter app):** `hc start` / `hc nav run` / `hc reload` automatically look for debug-only Dart VM Service extensions:
 - `ext.hillclimb.setTheme` (`mode`: `light` | `dark` | `system`) — switches themes inside the running app on any screen (even Login or Splash).

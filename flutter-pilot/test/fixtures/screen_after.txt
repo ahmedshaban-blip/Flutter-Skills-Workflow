@@ -1,0 +1,48 @@
+Found 46 interactive element(s):
+
+Type: Text, Key: "last_action", Text: "Last action: Primary", bounds: {"x":16,"y":96,"width":379,"height":24}
+Type: Text, Text: "Design system", bounds: {"x":16,"y":136,"width":379,"height":20}
+Type: DsPrimaryButton, Key: "ds_primary_button", bounds: {"x":16,"y":164,"width":90,"height":44}
+Type: GestureDetector, bounds: {"x":16,"y":164,"width":90,"height":44}
+Type: Text, Text: "Primary", bounds: {"x":36,"y":176,"width":50,"height":20}
+Type: DsSecondaryButton, Key: "ds_secondary_button", bounds: {"x":114,"y":164,"width":108,"height":44}
+Type: GestureDetector, bounds: {"x":114,"y":164,"width":108,"height":44}
+Type: Text, Text: "Secondary", bounds: {"x":134,"y":176,"width":68,"height":20}
+Type: DsSelect<String>, Key: "ds_size_select", Text: "Size: Medium", bounds: {"x":16,"y":216,"width":131,"height":38}
+Type: DsSelect<int>, Key: "ds_quantity_select", Text: "Quantity: 1", bounds: {"x":155,"y":216,"width":113,"height":38}
+Type: Text, Text: "Primary tapped", bounds: {"x":16,"y":900,"width":120,"height":20}
+Type: DsTile, bounds: {"x":16,"y":254,"width":379,"height":48}
+Type: GestureDetector, bounds: {"x":16,"y":254,"width":379,"height":48}
+Type: Text, Text: "Tappable tile", bounds: {"x":16,"y":268,"width":355,"height":20}
+Type: RichText, Text: "", bounds: {"x":371,"y":266,"width":24,"height":24}
+Type: Text, Text: "Built-in generic widgets", bounds: {"x":16,"y":362,"width":379,"height":20}
+Type: DropdownButton<String>, Key: "fruit_dropdown", bounds: {"x":16,"y":382,"width":79,"height":48}
+Type: InkWell, bounds: {"x":16,"y":382,"width":79,"height":48}
+Type: GestureDetector, bounds: {"x":16,"y":382,"width":79,"height":48}
+Type: Text, Text: "Apple", bounds: {"x":16,"y":394,"width":42,"height":24}
+Type: RichText, Text: "", bounds: {"x":71,"y":394,"width":24,"height":24}
+Type: PopupMenuButton<String>, Key: "actions_menu", bounds: {"x":330,"y":388,"width":65,"height":36}
+Type: InkWell, bounds: {"x":330,"y":388,"width":65,"height":36}
+Type: GestureDetector, bounds: {"x":330,"y":388,"width":65,"height":36}
+Type: Text, Text: "Actions", bounds: {"x":338,"y":396,"width":49,"height":20}
+Type: Radio<int>, Key: "radio_1", bounds: {"x":16,"y":430,"width":48,"height":48}
+Type: Text, Text: "One", bounds: {"x":64,"y":444,"width":26,"height":20}
+Type: Radio<int>, Key: "radio_2", bounds: {"x":90,"y":430,"width":48,"height":48}
+Type: Text, Text: "Two", bounds: {"x":138,"y":444,"width":27,"height":20}
+Type: RadioListTile<int>, Key: "radio_tile_3", bounds: {"x":16,"y":478,"width":379,"height":56}
+Type: InkWell, bounds: {"x":16,"y":478,"width":379,"height":56}
+Type: GestureDetector, bounds: {"x":16,"y":478,"width":379,"height":56}
+Type: Radio<int>, bounds: {"x":32,"y":486,"width":40,"height":40}
+Type: Text, Text: "Three", bounds: {"x":88,"y":494,"width":283,"height":24}
+Type: ElevatedButton, Key: "icon_button", enabled: "true", bounds: {"x":16,"y":534,"width":123,"height":48}
+Type: BackButton, bounds: {"x":4,"y":28,"width":48,"height":48}
+Type: Text, Text: "Custom Widgets", bounds: {"x":72,"y":38,"width":162,"height":28}
+Type: GestureDetector, bounds: {"x":0,"y":810,"width":137,"height":80}
+Type: RichText, Text: "", bounds: {"x":57,"y":828,"width":24,"height":24}
+Type: Text, Text: "Home", bounds: {"x":51,"y":860,"width":34,"height":16}
+Type: GestureDetector, bounds: {"x":137,"y":810,"width":137,"height":80}
+Type: RichText, Text: "", bounds: {"x":194,"y":828,"width":24,"height":24}
+Type: Text, Text: "Profile", bounds: {"x":186,"y":860,"width":39,"height":16}
+Type: GestureDetector, bounds: {"x":274,"y":810,"width":137,"height":80}
+Type: RichText, Text: "", bounds: {"x":331,"y":828,"width":24,"height":24}
+Type: Text, Text: "Settings", bounds: {"x":319,"y":860,"width":48,"height":16}

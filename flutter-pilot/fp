@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+# fp - flutter-pilot wrapper. Follows a symlink so it works from ~/.local/bin.
+set -eu
+SELF=$0
+while [ -L "$SELF" ]; do
+  LINK=$(readlink "$SELF")
+  case $LINK in
+    /*) SELF=$LINK ;;
+    *) SELF=$(dirname -- "$SELF")/$LINK ;;
+  esac
+done
+DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+exec "${FP_PYTHON:-python3}" "$DIR/scripts/flutter_pilot.py" "$@"
