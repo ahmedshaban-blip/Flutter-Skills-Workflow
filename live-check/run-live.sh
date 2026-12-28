@@ -35,7 +35,8 @@ run() {                       # run <label> <command...>
 wait_for_uri() {              # wait_for_uri <file> <tries>
   local file=$1 tries=${2:-60} i uri=""
   for i in $(seq 1 "$tries"); do
-    uri=$(grep -oE 'https?://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_=+-]+/?' "$file" 2>/dev/null | head -1)
+    grep -hE '(Dart VM|Debug service|is available at)' "$file" 2>/dev/null | tail -2 | sed 's/^/    service line: /' >> "$LOG"
+    uri=$(grep -oE '(https?|wss?)://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_=+%-]+/?(ws)?' "$file" 2>/dev/null | head -1)
     [ -n "$uri" ] && { printf '%s' "$uri"; return 0; }
     sleep 2
   done
