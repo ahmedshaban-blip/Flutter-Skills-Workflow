@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# wspec - measure a web screen, approve the numbers, check the build.
+#
+#   wspec detect --in .
+#   wspec measure --in uispec-out/home.default.json --from dom --screen home
+#   wspec measure --in shot.png --dpr 3 --screen home
+#   wspec show .uispec/spec.json
+#   wspec approve .uispec/spec.json
+#   wspec check uispec-out/home.default.json
+#   wspec diff a.json b.json [--strict]
+#   wspec cache list | clear
+#   wspec cost --in shot.png --dpr 3
+set -euo pipefail
+
+self="${BASH_SOURCE[0]}"
+if [ -L "$self" ]; then self="$(readlink -f "$self" 2>/dev/null || echo "$self")"; fi
+here="$(cd "$(dirname "$self")" && pwd)"
+script="$here/scripts/wspec.py"
+
+[ -f "$script" ] || { echo "wspec: cannot find scripts/wspec.py next to $here" >&2; exit 2; }
+
+if command -v python3 >/dev/null 2>&1; then PY=python3
+elif command -v python >/dev/null 2>&1; then PY=python
+else echo "wspec: python 3 is not on PATH" >&2; exit 2; fi
+
+exec "$PY" "$script" "$@"

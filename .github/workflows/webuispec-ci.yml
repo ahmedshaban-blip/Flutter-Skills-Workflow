@@ -1,0 +1,62 @@
+name: webuispec
+
+# The measuring pipeline for web-ui-screenshot: DOM dump -> spec, the tolerance
+# diff, the per-screen cache and the pixel measurer.
+
+on:
+  push:
+    paths:
+      - "web-ui-screenshot/**"
+      - ".github/workflows/webuispec-ci.yml"
+  pull_request:
+    paths:
+      - "web-ui-screenshot/**"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04]
+        python: ["3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Pillow
+        run: python -m pip install --upgrade pip Pillow
+      - name: Run the suite
+        working-directory: web-ui-screenshot
+        run: python -m unittest discover -s test -v
+      - name: The CLI answers
+        working-directory: web-ui-screenshot
+        run: |
+          ./wspec detect --in scripts
+          ./wspec measure --in test/fixtures/known-390x844@3x.png --dpr 3 \
+            --screen known --out /tmp/known.json
+          ./wspec show /tmp/known.json
+
+  proof:
+    name: the diff finds what was built wrong
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --upgrade pip Pillow
+      - name: A good build has no findings
+        working-directory: web-ui-screenshot/test/proof
+        run: |
+          ../../wspec diff truth.json measured.json
+      - name: A wrong build fails with named findings
+        working-directory: web-ui-screenshot/test/proof
+        run: |
+          if ../../wspec diff truth.json measured-wrong.json; then
+            echo "expected a hard finding"; exit 1
+          fi
+          ../../wspec diff truth.json measured-wrong.json | grep -q "pad-left 12, expected 16"

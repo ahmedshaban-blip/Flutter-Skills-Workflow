@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# fspec - measure a Flutter screen, approve the numbers, check the build.
+#
+#   fspec detect --in lib/
+#   fspec measure --in shot.png --dpr 3 --screen checkout
+#   fspec measure --in uispec-out/checkout.default.json --from tree
+#   fspec show .uispec/spec.json
+#   fspec approve .uispec/spec.json
+#   fspec check uispec-out/checkout.default.json
+#   fspec diff a.json b.json [--strict]
+#   fspec cache list | clear
+#   fspec cost --in shot.png --dpr 3
+set -euo pipefail
+
+self="${BASH_SOURCE[0]}"
+if [ -L "$self" ]; then self="$(readlink -f "$self" 2>/dev/null || echo "$self")"; fi
+here="$(cd "$(dirname "$self")" && pwd)"
+script="$here/scripts/fspec.py"
+
+[ -f "$script" ] || { echo "fspec: cannot find scripts/fspec.py next to $here" >&2; exit 2; }
+
+if command -v python3 >/dev/null 2>&1; then PY=python3
+elif command -v python >/dev/null 2>&1; then PY=python
+else echo "fspec: python 3 is not on PATH" >&2; exit 2; fi
+
+exec "$PY" "$script" "$@"

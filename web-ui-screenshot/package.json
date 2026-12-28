@@ -1,0 +1,15 @@
+{
+  "name": "web-ui-screenshot",
+  "private": true,
+  "type": "module",
+  "description": "Measure a live page into a layout spec, then check the build against it.",
+  "scripts": {
+    "measure": "node scripts/dom.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0"
+  },
+  "optionalDependencies": {
+    "puppeteer-core": "^23.0.0"
+  }
+}

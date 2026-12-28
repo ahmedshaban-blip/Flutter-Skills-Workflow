@@ -1,304 +1,138 @@
 ---
 name: flutter-ui-screenshot
-description: Recreate screenshot-driven Flutter UI with pixel precision.
-version: 0.1.0
-author: Ahmed Shaban, Hermes Agent
+description: Rebuild a screen in Flutter - mobile, Flutter web, or desktop on Windows, macOS and Linux - from a reference screenshot or an existing screen, by measuring it into a layout spec and checking the build against that spec. Use when a Flutter screen must match a reference exactly, or when an existing screen must be corrected against one.
+version: 1.0.0
+author: Ahmed Shaban
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
-  hermes:
-    tags: [flutter, ui, screenshots, golden-tests, accessibility]
+  tags: [flutter, ui, screenshot, layout-spec, golden-tests, rtl]
 ---
 
-# Flutter UI Screenshot Implementation
+# Flutter UI from a measured spec
 
-Recreate supplied screenshots as responsive Flutter UI while preserving the host project's theme, components, assets, packages, and architecture. Treat screenshots as visual evidence rather than a complete specification: inspect, measure, implement, render, compare, and refine without inventing unseen design.
+A screenshot is evidence, not a specification. This skill turns a screen into
+numbers first - x, y, width, height, padding, gaps, radii, font size, weight,
+letter spacing, line height, colours, text - then builds against those numbers
+and checks the build against them. You never judge a rebuild by looking at two
+pictures side by side.
 
-## When to Use
+It works for a Flutter app on a phone, in a browser, or as a desktop window.
+The same numbers describe all three, because the spec is in logical pixels.
 
-Use this skill when:
+## What you do, in order
 
-- A Flutter screen or component must match one or more reference screenshots.
-- Existing UI must be corrected against a visual reference.
-- Responsive variants must be inferred from screenshots at known target sizes.
-- Golden tests are required for screenshot-driven work.
+1. **Detect.** `fspec detect --in <path>`. A React app or a Figma export is not
+   a Flutter reference; if the answer is not Flutter, stop and say so.
+2. **Measure the reference.** Two sources, best first:
+   - the app itself, if you can run it: `probe/` walks the element tree and
+     writes the truth (font family, weight, padding, z-order, text).
+   - a screenshot, when the app is not available: `fspec measure --in shot.png
+     --dpr 3`. Geometry and colour come out exact; font family, weight and
+     z-order cannot, and the spec says so in `inferred`.
+3. **Read the table.** `fspec show <spec.json>` prints one line per node and
+   its cost. That table is what you reason over - not the image.
+4. **Get it approved.** `fspec approve <spec.json>` freezes the spec. Show the
+   user the table and the assumptions before writing a widget. This is the
+   artefact they approve; the code is not the contract, the spec is.
+5. **Build** the smallest faithful widget tree, reusing the project's theme,
+   tokens, components and localisation.
+6. **Measure the build** the same way: the probe, at the same viewport, dpr,
+   text scale, locale and direction.
+7. **Check.** `fspec check <built.json>`. You get named findings, not a
+   percentage of differing pixels:
+   `col / row / text Total   size 18, expected 16 (+2, tol 0.5)`.
+   Fix the largest cause first, re-measure, repeat.
+8. **Cover the states.** Not one frame: `references/states-and-rtl.md` lists
+   the matrix - scroll, empty, loading, error, long text, dark, RTL.
+9. **Report** what matched, what is inside tolerance, and what is not
+   measurable. Never claim a match you did not measure.
 
-Do not use it to redesign the product, replace the design system, or infer brand assets that were not supplied or already present.
+## Commands
 
-## Operating Rules
-
-1. **Inspect before drawing.** Examine current theme, design tokens, shared components, assets, fonts, icons, localization, navigation, and comparable screens before writing widgets.
-2. **Reuse before recreating.** Prefer project components and tokens when they can produce the reference accurately.
-3. **No invented design.** Do not fabricate logos, illustrations, copy, hidden states, interactions, colors, breakpoints, or assets that are not supported by references or project conventions.
-4. **Ask for missing assets one at a time.** Request only the highest-blocking asset or fact, wait for it, then reassess; do not send a shopping list.
-5. **Keep versions stable.** Do not add or upgrade packages unless the task requires it and approval is obtained for the dependency change.
-6. **Work locally.** Do not push, publish, deploy, upload assets, or change remote/shared systems.
-7. **Verify with rendered output.** Code inspection is not proof of visual fidelity.
-
-## Inputs to Establish
-
-Collect or derive:
-
-- Reference screenshot files and exact pixel dimensions.
-- Intended logical viewport, device pixel ratio, platform, and text scale when known.
-- Required target sizes and supported orientation(s).
-- Expected interaction/state for each screenshot.
-- Source assets, font files, icon source, and localization keys.
-- Safe-area, keyboard, system-bar, and scroll position assumptions.
-- Acceptance method: visual review, golden threshold, or both.
-
-If metadata is unavailable, preserve it as an explicit assumption rather than silently choosing values.
-
-## Decision Trees
-
-### Choose existing versus new UI pieces
-
-```text
-Can an existing project component match the reference via supported inputs?
-├─ Yes → reuse it.
-└─ No
-   ├─ Is the difference a legitimate reusable variant? → extend it minimally.
-   └─ Is it unique to this screen? → create a local widget.
+```sh
+fspec detect --in lib/                    # which framework is this?
+fspec measure --in shot.png --dpr 3 --screen checkout --state default
+fspec measure --in uispec-out/checkout.default.json --from tree
+fspec show .uispec/approved/checkout.default.json
+fspec approve .uispec/spec.json --variant default
+fspec check uispec-out/checkout.default.json
+fspec diff reference.json built.json --strict
+fspec cache list | clear
+fspec cost --in shot.png --dpr 3           # what reading the image costs
 ```
 
-Do not alter a shared component globally merely to force one screenshot match if doing so risks unrelated screens.
+Exit codes: `0` clean, `1` a hard finding beyond tolerance, `2` a broken or
+missing spec. Use them in CI; do not eyeball the output instead.
 
-### Handle a missing visual element
+## Measure the app, not the screenshot
 
-```text
-Is the exact asset already in the project?
-├─ Yes → use it with the project's asset conventions.
-└─ No
-   ├─ Is it a standard icon represented by the project's icon system? → use that exact semantic icon.
-   └─ Is visual identity or geometry specific? → ask for that one missing asset.
+`probe/` is a small Dart library that walks the element tree and reports what
+is really there. It is part of this skill; nothing else has to be installed.
+
+```sh
+# one-off: copy the probe next to your widget tests
+mkdir -p test/uispec && cp probe/*.dart test/uispec/
+cp probe/spec_harness.dart test/uispec/
+# then write a test that pumps your screen and calls captureSpec()
+flutter test test/uispec/spec_test.dart
 ```
 
-Do not trace, approximate, generate, or substitute a brand image without explicit permission.
+Details, including the live-app service extension for a running device, in
+`references/measure.md`. The dump is deliberately lossless; the wrapper
+collapsing that makes it cheap happens in `scripts/spec_elements.py`.
 
-### Choose responsive behavior
+## Budget
 
-```text
-Are multiple reference sizes supplied?
-├─ Yes → infer only the layout changes demonstrated across them.
-└─ No
-   ├─ Does the project define breakpoints/constraints? → follow them.
-   └─ No → use content-driven constraints and document uncertain behavior.
-```
+Measured on a known screen, characters counted and divided by 4:
 
-### Handle mismatch during comparison
+| Read | Cost |
+| --- | --- |
+| A 1170x2532 screenshot as an image | ~3950 tokens |
+| The same screen as a table, 7 nodes | ~165 tokens |
+| A list screen as a table, 27 nodes | ~560 tokens |
+| A 40-node screen, at that rate | ~830 tokens |
+| This file | ~1.3k tokens |
+| `references/` on demand | 0 until read |
 
-```text
-Is the viewport/font/DPR/state wrong?
-├─ Yes → correct the test environment first.
-└─ No
-   ├─ Is the mismatch caused by a missing font or asset? → request the highest-blocking one.
-   ├─ Is it a token/component configuration issue? → correct inputs or the smallest safe variant.
-   └─ Is it local geometry/painting? → adjust the local implementation and rerender.
-```
+Rules that keep it there: read the table, not the image; never send the whole
+element dump to the model, collapse it first; cache a measured screen
+(`fspec measure` caches by content hash) and never measure it twice; on a
+re-measure use `fspec diff` against the previous spec instead of re-reading
+everything.
 
-## Procedure
+## What this cannot measure
 
-### 1. Inspect project UI foundations
+Say this out loud rather than guessing:
 
-- Read project instructions and the nearest comparable screens.
-- Inspect theme extensions, color roles, typography, spacing, radii, elevation, breakpoints, animation durations, and platform adaptations.
-- Inspect shared components, layout primitives, image wrappers, icon libraries, asset manifests, font declarations, localization setup, directionality handling, routing, and UI test utilities.
-- Check dependency manifests and lockfiles without changing versions.
+- Anything painted by a `CustomPainter`, a `Canvas`, a shader or a platform
+  view: a chart, a map, a video, a signature pad. The spec gives you its box
+  and nothing inside it.
+- Font family and weight from a screenshot. Only from the tree.
+- A blur, a gradient's stops, an image's content.
+- What is below the fold, or behind an animation, until you capture that state.
+- Anything the OS draws: status bar, gesture bar, notch. Capture those
+  consistently or exclude them with `--crop`.
 
-**Complete when:** each visible screenshot element maps to an existing token/component/asset or is marked as genuinely missing.
+`references/limits.md` has the full list and what to do instead for each.
 
-### 2. Inventory the reference
+## References
 
-For each screenshot, record:
+- `references/capture.md` - per-platform capture: mobile, Flutter web, desktop.
+- `references/measure.md` - the probe, the harness, the live extension.
+- `references/spec-format.md` - every field, and the raw dump it comes from.
+- `references/compare.md` - tolerances, findings, approve-then-check.
+- `references/states-and-rtl.md` - the state matrix, Arabic and RTL as numbers.
+- `references/limits.md` - what is not measurable, and why.
 
-- Pixel dimensions and any known logical viewport/DPR.
-- Major regions and their alignment, constraints, padding, gaps, and layering.
-- Typography hierarchy, line count, truncation, and apparent font weight.
-- Colors, borders, radii, shadows, opacity, imagery, and icon geometry.
-- Scroll position, selected state, loading/content state, and system chrome.
-- Evidence of fixed, flexible, wrapping, scrolling, or overlaid behavior.
+## Rules that keep a rebuild honest
 
-Measure relationships, not only isolated pixels. Separate observations from assumptions.
-
-**Complete when:** all visible regions are accounted for and uncertainties are explicitly listed.
-
-### 3. Resolve blockers one at a time
-
-- Rank missing inputs by whether they block geometry or identity.
-- Ask for the single highest-impact missing asset or fact.
-- Explain briefly where it appears and why an existing project resource cannot substitute.
-- After receiving it, inspect again before asking for another.
-
-If the user authorizes a placeholder, make it conspicuous in code and exclude it from claims of pixel fidelity.
-
-**Complete when:** implementation can proceed without unauthorized invention, or the task is explicitly blocked by one requested input.
-
-### 4. Plan responsive constraints
-
-- Use project breakpoints when they exist.
-- Prefer constraints, flex, wrapping, aspect ratios, and bounded content widths over coordinates tied to one device.
-- Determine which dimensions are intrinsic, fixed by evidence, proportional, or flexible.
-- Account for safe areas, keyboard insets, text scale, and scroll behavior.
-- Define target-size and edge-case golden scenarios before implementation.
-
-**Complete when:** every major region has a stated width/height/overflow strategy for each target class.
-
-### 5. Build the smallest faithful widget tree
-
-- Reuse theme roles, text styles, components, assets, semantics, and localization APIs.
-- Add local widgets where they improve clarity or isolate screenshot-specific behavior.
-- Extend shared components only when the variant is valid beyond this screen and does not change current defaults.
-- Keep content out of hard-coded strings when the project localizes equivalent UI.
-- Use direction-aware APIs such as start/end padding, alignment, and positioned values.
-- Preserve architecture and state-management conventions; do not add a new design system or presentation pattern.
-
-**Complete when:** the screen renders at all target sizes with no avoidable overflow, clipping, or unrelated shared-component regression.
-
-### 6. Render controlled screenshots
-
-Render the actual Flutter UI at each target configuration. Control, where applicable:
-
-- Logical viewport and device pixel ratio.
-- Text scale and locale.
-- Text direction.
-- Platform/theme brightness.
-- Safe-area and system-view padding.
-- Fonts and asset loading.
-- Clock, animation, network, image, and state nondeterminism.
-
-Wait for fonts, images, and animations to settle using project-standard test utilities; avoid arbitrary delays when deterministic settling is possible.
-
-**Complete when:** each reference has a reproducible candidate render under a recorded configuration.
-
-### 7. Compare and iterate
-
-- Compare reference and candidate at identical dimensions.
-- Inspect overlays and pixel diffs in addition to side-by-side views.
-- Fix mismatches from largest structural cause to smallest detail: environment, bounds, typography, spacing, assets, colors, borders/shadows, then subpixel alignment.
-- Change one cause at a time and rerender all affected target sizes.
-- Check that a fix for one viewport does not degrade another.
-
-Do not hide meaningful differences behind a broad golden tolerance. Use a narrow project-appropriate threshold and document platform-rendering exceptions.
-
-**Complete when:** remaining differences are understood, accepted, and within the agreed threshold at every target size.
-
-### 8. Add golden and behavior tests
-
-Add golden coverage for:
-
-- Every required target size and reference state.
-- Narrowest supported width and at least one wider layout.
-- Long or multiline localized text.
-- Large supported text scale.
-- RTL direction and a representative RTL locale.
-- Empty, loading, error, and dense-content states when the screen supports them.
-- Keyboard or scroll extremes when relevant.
-
-Keep interaction, semantics, and state behavior in normal widget tests; golden tests complement rather than replace them. Update baselines only after inspecting diffs and confirming the new image is correct.
-
-**Complete when:** target and edge-case goldens pass deterministically, and behavior/semantics tests cover nonvisual requirements.
-
-### 9. Verify accessibility and localization
-
-- Confirm semantic labels, roles, focus order, and actionable target sizes.
-- Check contrast against project and platform requirements.
-- Verify content remains usable at large text scale without silent clipping.
-- Render both LTR and RTL; mirror directional layout and icons only when semantically correct.
-- Use localized strings, pluralization, and date/number formatting in the project's style.
-- Confirm screen-reader text does not duplicate decorative imagery or visible labels.
-
-**Complete when:** accessibility, localization, and RTL checks pass without reducing reference fidelity at the required baseline state.
-
-### 10. Run local quality gates
-
-Run the repository's formatter, analyzer/linter, focused widget and golden tests, then the relevant broader suite. Review changed golden artifacts directly.
-
-**Complete when:** all applicable local checks pass and every changed baseline is intentionally approved by visual inspection.
-
-## Comparison Loop
-
-For every target screenshot:
-
-1. Normalize reference and render dimensions.
-2. Produce a candidate screenshot from the real widget.
-3. Create or inspect an alpha overlay and absolute pixel diff.
-4. Note mismatch regions and classify the root cause.
-5. Correct the root cause, not isolated symptoms.
-6. Rerender the full target matrix.
-7. Record the final threshold and any accepted rendering variance.
-
-If tooling supports only side-by-side inspection, state that limitation; do not claim pixel-level comparison without a diff.
-
-## Golden-Test Matrix
-
-Use project conventions to express at least this matrix:
-
-| Dimension | Required coverage |
-|---|---|
-| Reference | Every supplied screenshot size/state |
-| Width | Narrow supported, reference, and wider layout |
-| Text | Default and large supported text scale |
-| Locale | Default locale, long text locale/sample, RTL locale |
-| Theme | Reference brightness; both themes if the feature supports both |
-| State | Reference plus applicable loading/empty/error/dense states |
-| Insets | Safe area; keyboard shown when input layout is relevant |
-
-Avoid multiplying irrelevant combinations. Choose risk-based cases that exercise distinct layout behavior.
-
-## Accessibility and RTL Checklist
-
-- Interactive controls have semantic roles, names, enabled state, and adequate hit regions.
-- Focus order follows visual and reading order.
-- Decorative elements are excluded from semantics.
-- Text honors supported scaling and does not rely on fixed-height containers without evidence.
-- Start/end spacing and alignment replace left/right where direction should mirror.
-- Directional icons mirror only when their meaning depends on direction.
-- Mixed-direction content, numbers, and punctuation remain readable.
-- Color is not the sole carrier of state or meaning.
-- Contrast and disabled-state legibility meet project requirements.
-
-## Pitfalls
-
-- Starting widget implementation before checking the theme, shared components, fonts, and assets.
-- Eyeballing only one viewport and compensating with device-specific coordinates.
-- Using system fallback fonts while tuning spacing against a custom-font reference.
-- Replacing a missing brand asset with a similar icon or generated approximation.
-- Asking for all possible assets at once instead of the one current blocker.
-- Hard-coding visible copy in a localized project.
-- Using left/right APIs that break RTL.
-- Cropping or disabling text scaling to make a baseline pass.
-- Accepting a golden solely because a high tolerance masks differences.
-- Updating baselines without reviewing the generated images and diffs.
-- Global edits to shared theme/components that regress unrelated screens.
-- Treating a screenshot as evidence for interactions or states it does not show.
-- Adding screenshot, font, or state packages when existing project tools suffice.
-
-## Verification
-
-Verify all applicable items:
-
-- [ ] Theme, tokens, shared components, assets, fonts, localization, and comparable screens were inspected first.
-- [ ] No design, copy, interaction, breakpoint, or asset was invented.
-- [ ] Missing assets were requested individually, highest blocker first.
-- [ ] Existing components were reused or minimally extended without changing unrelated defaults.
-- [ ] Layout uses responsive constraints and passes every target viewport.
-- [ ] Candidate renders used controlled viewport, DPR, fonts, locale, direction, and state.
-- [ ] Each candidate was compared with its reference using overlays/pixel diffs when available.
-- [ ] Remaining variance is measured, understood, and within the agreed threshold.
-- [ ] Golden tests cover target sizes and risk-based edge cases.
-- [ ] Large text, long localized content, accessibility semantics, and RTL were tested.
-- [ ] Formatter, analyzer/linter, focused tests, and relevant broader tests pass.
-- [ ] Dependency versions are unchanged unless explicitly required and approved.
-- [ ] Only local files changed; no remote, publication, deployment, or shared-system action occurred.
-
-## Completion Criteria
-
-The task is complete only when:
-
-1. The real Flutter widget renders pixel-close to every supplied reference at the matched configuration.
-2. Responsive behavior works at all required sizes and selected layout edge cases without overflow or unjustified clipping.
-3. Visual differences were compared from rendered images and any accepted variance is explicit.
-4. Golden tests protect reference sizes and relevant edge cases.
-5. Accessibility, localization, large text, and RTL behavior are verified.
-6. Local formatting, static analysis, widget/golden tests, and relevant broader tests pass.
-7. The implementation reuses project foundations, preserves package versions, invents no design, and changes only local project files.
+- No invented design: no logo, copy, colour, breakpoint or asset that the
+  reference or the project does not already have.
+- Reuse the project's tokens and components. A local widget only when the
+  reference really is local.
+- One viewport is not a layout. Constraints and flex first; a coordinate only
+  when the reference pins it.
+- Keep the theme, architecture and state management the project already uses.
+- Do not add packages to make measurement easier. The probe needs none.
+- Work locally: no push, publish or deploy as part of this skill.

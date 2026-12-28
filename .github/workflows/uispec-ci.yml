@@ -1,0 +1,42 @@
+name: uispec
+
+# The measuring pipeline for flutter-ui-screenshot: spec format, wrapper
+# collapse, the tolerance diff, the per-screen cache and the pixel measurer.
+
+on:
+  push:
+    paths:
+      - "flutter-ui-screenshot/**"
+      - ".github/workflows/uispec-ci.yml"
+  pull_request:
+    paths:
+      - "flutter-ui-screenshot/**"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04]
+        python: ["3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Pillow
+        run: python -m pip install --upgrade pip Pillow
+      - name: Run the suite
+        working-directory: flutter-ui-screenshot
+        run: python -m unittest discover -s test -v
+      - name: The CLI answers
+        working-directory: flutter-ui-screenshot
+        run: |
+          ./fspec detect --in scripts
+          ./fspec measure --in test/fixtures/known-390x844@3x.png --dpr 3 \
+            --screen known --out /tmp/known.json
+          ./fspec show /tmp/known.json
+          ./fspec cost --in test/fixtures/known-390x844@3x.png --dpr 3

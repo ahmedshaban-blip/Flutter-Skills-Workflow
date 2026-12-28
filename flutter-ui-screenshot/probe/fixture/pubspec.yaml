@@ -1,0 +1,15 @@
+name: uispec_fixture
+description: A screen with deliberately exact spacing, so a measured spec can be checked against the truth.
+publish_to: none
+version: 1.0.0
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
