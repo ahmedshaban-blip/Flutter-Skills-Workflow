@@ -45,41 +45,60 @@ wait_for_uri() {              # wait_for_uri <file> <tries>
 say "flutter: $(flutter --version 2>&1 | head -1)"
 say "marionette: $(command -v marionette || echo MISSING)"
 
-# ---------------------------------------------------------------- endpoint 1
+# ------------------------------------------------------------ endpoint hunt
+# A URI on its own is not an endpoint: marionette also needs the app's
+# ext.flutter.marionette extensions to answer. So each candidate is tried with
+# a real `fp snap` before it is accepted, and every attempt is reported.
+try_endpoint() {               # try_endpoint <label> <logfile> <pid> <uri>
+  local label=$1 file=$2 pid=$3 uri=$4
+  say "$label: URI $uri"
+  run "$label: fp use" $FP use "$uri"
+  run "$label: fp snap" $FP snap
+  if [ "$LAST_RC" -eq 0 ]; then
+    URI="$uri"
+    return 0
+  fi
+  say "$label: the URI answers but fp snap failed; this endpoint cannot drive the app"
+  kill "$pid" 2>/dev/null || true
+  return 1
+}
+
+URI=""
+TEST_PID=""; WEB_PID=""
+
 say "endpoint 1: flutter test --start-paused"
 (cd "$APP" && timeout 600 flutter test --start-paused test/live_test.dart \
    > "$ROOT/live-test.log" 2>&1) &
 TEST_PID=$!
-URI=$(wait_for_uri "$ROOT/live-test.log" 60) || URI=""
-if [ -n "$URI" ]; then
-  say "endpoint 1 up: $URI"
+CAND=$(wait_for_uri "$ROOT/live-test.log" 60) || CAND=""
+if [ -n "$CAND" ]; then
+  try_endpoint "endpoint 1" "$ROOT/live-test.log" "$TEST_PID" "$CAND" || URI=""
 else
   say "endpoint 1: no VM service URI appeared"
-  sed 's/^/    /' "$ROOT/live-test.log" | tail -40 | tee -a "$LOG"
+  tail -30 "$ROOT/live-test.log" | sed 's/^/    /' | tee -a "$LOG"
+  kill "$TEST_PID" 2>/dev/null || true
 fi
 
 if [ -z "$URI" ]; then
-  kill "$TEST_PID" 2>/dev/null
-  # -------------------------------------------------------------- endpoint 2
   say "endpoint 2: flutter run -d web-server"
   (cd "$APP" && timeout 600 flutter run -d web-server --web-port 8080 \
      > "$ROOT/live-web.log" 2>&1) &
   WEB_PID=$!
-  URI=$(wait_for_uri "$ROOT/live-web.log" 90) || URI=""
-  if [ -n "$URI" ]; then
-    say "endpoint 2 up: $URI"
+  CAND=$(wait_for_uri "$ROOT/live-web.log" 90) || CAND=""
+  if [ -n "$CAND" ]; then
+    try_endpoint "endpoint 2" "$ROOT/live-web.log" "$WEB_PID" "$CAND" || URI=""
   else
     say "endpoint 2: no VM service URI appeared"
-    sed 's/^/    /' "$ROOT/live-web.log" | tail -40 | tee -a "$LOG"
-    say "web log head"
-    head -30 "$ROOT/live-web.log" | sed 's/^/    /' | tee -a "$LOG"
+    tail -30 "$ROOT/live-web.log" | sed 's/^/    /' | tee -a "$LOG"
   fi
 fi
 
 if [ -z "$URI" ]; then
-  say "RESULT: no endpoint. The raw logs above are the result."
+  say "RESULT: no endpoint could drive the app. The raw logs above are the result."
+  [ -n "$WEB_PID" ] && kill "$WEB_PID" 2>/dev/null
   exit 1
 fi
+say "driving $URI"
 
 # -------------------------------------------------------------- drive it
 say "driving $URI"

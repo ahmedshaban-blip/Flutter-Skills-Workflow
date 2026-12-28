@@ -56,6 +56,13 @@ jobs:
           flutter pub get
           { echo "=== flutter analyze"; flutter analyze 2>&1; echo "=== analyze exit $?"; } | tee -a "$GITHUB_WORKSPACE/live-check-output.log"
 
+      - name: does pilot_flutter compile for web
+        working-directory: live-check/app
+        run: |
+          { echo "=== flutter build web (does the binding compile for web)";
+            flutter build web 2>&1 | tail -25; echo "=== build web exit ${PIPESTATUS[0]}"; } \
+            | tee -a "$GITHUB_WORKSPACE/live-check-output.log"
+
       - name: drive the live app
         run: bash live-check/run-live.sh
 
