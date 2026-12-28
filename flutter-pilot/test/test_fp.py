@@ -502,7 +502,8 @@ class TestSetupApp(unittest.TestCase):
         main = read(self.path("lib/main.dart"), newline="")
         self.assertNotIn("\n", main.replace("\r\n", ""))
         self.assertIn("import \"package:pilot_flutter/pilot_flutter.dart\";\r\n", main)
-        self.assertNotIn("flutter/foundation.dart", main)
+        # kDebugMode is in foundation.dart; material.dart does not re-export it
+        self.assertIn("import \"package:flutter/foundation.dart\";\r\n", main)
 
     def test_missing_folder(self):
         p = subprocess.run([sys.executable, SCRIPT, "setup-app", os.path.join(self.tmp, "nope")],

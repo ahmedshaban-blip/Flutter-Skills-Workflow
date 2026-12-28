@@ -1291,8 +1291,8 @@ def dependency_status(src, app, pkg):
 
 MAIN_BINDING = re.compile(r"(?m)^([ \t]*)(\w+)\.ensureInitialized\(\)[ \t]*;?[^\n]*$")
 MAIN_DECL = re.compile(r"void\s+main\s*\([^)]*\)\s*(?:async\s*)?\{")
-FLUTTER_IMPORT = re.compile(
-    r"import\s+['\"]package:flutter/(foundation|widgets|material|cupertino)\.dart['\"];")
+FOUNDATION_IMPORT = re.compile(
+    r"import\s+['\"]package:flutter/foundation\.dart['\"];")
 PILOT_IMPORT = re.compile(r"import\s+['\"]package:pilot_flutter/pilot_flutter\.dart['\"];")
 
 
@@ -1337,7 +1337,9 @@ def main_status(src):
         src = add_import(src, "import %spackage:pilot_flutter/pilot_flutter.dart%s;"
                          % (q, q), nl)
         note += "; added the pilot_flutter import"
-    if not FLUTTER_IMPORT.search(src):
+    # kDebugMode lives in foundation.dart, which material.dart does not
+    # re-export: without this import the generated main() does not compile.
+    if not FOUNDATION_IMPORT.search(src):
         src = add_import(src, "import %spackage:flutter/foundation.dart%s;" % (q, q), nl)
         note += "; added the flutter/foundation import for kDebugMode"
     return "added", note, src

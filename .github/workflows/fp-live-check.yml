@@ -46,14 +46,18 @@ jobs:
           $FP setup-app live-check/app --dry-run
           $FP setup-app live-check/app
 
+      - name: web support
+        working-directory: live-check/app
+        run: flutter create --platforms=web --project-name live_check .
+
       - name: pub get and analyze with the binding
         working-directory: live-check/app
         run: |
           flutter pub get
-          flutter analyze || true
+          { echo "=== flutter analyze"; flutter analyze 2>&1; echo "=== analyze exit $?"; } | tee -a "$GITHUB_WORKSPACE/live-check-output.log"
 
       - name: drive the live app
-        run: bash live-check/run-live.sh 2>&1 | tee -a live-check-output.log
+        run: bash live-check/run-live.sh
 
       - name: upload the log
         if: always()
