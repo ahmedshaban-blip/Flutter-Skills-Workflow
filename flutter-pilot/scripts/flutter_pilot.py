@@ -196,7 +196,24 @@ def marionette_argv(argv):
     return [found] + list(argv)
 
 
+# A tap that lands while a route is still animating can come back as a failed
+# extension. That is worth one retry; a missing element is not.
+RETRY_ON = re.compile(r"Extension .* failed|timed out|not hittable|hit test|Bad state", re.I)
+RETRIES = [0]
+
+
 def run_marionette(argv, timeout):
+    code, out, err = run_marionette_once(argv, timeout)
+    if code != 0 and RETRY_ON.search(err or out):
+        time.sleep(0.3)
+        code2, out2, err2 = run_marionette_once(argv, timeout)
+        if code2 == 0:
+            RETRIES[0] += 1
+            return code2, out2, err2
+    return code, out, err
+
+
+def run_marionette_once(argv, timeout):
     cmd = marionette_argv(argv)
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -982,8 +999,11 @@ def act(st, args, plan):
     timeout = timeout_of(args)
     s = session(st, tkey, create=True)
     steps, quiet, full, meta = plan(args, s)
+    before = RETRIES[0]
     message = execute(steps, targs, timeout)
     line = ok_line(args, quiet, full, message)
+    if RETRIES[0] > before:
+        line += " (retry)"
     s["last"] = line
     save_state(st)
     sys.stdout.write(line + "\n")
@@ -1164,11 +1184,13 @@ def cmd_run(st, args):
                 refresh(st, tkey, targs, timeout)
                 s = session(st, tkey)
                 plan_steps, quiet, full, _ = plan(a, s)
+            before = RETRIES[0]
             message = execute(plan_steps, targs, timeout)
         except Fail as f:
             err = "%s (step %d: %s)" % (f.msg, idx, name)
             break
-        oks.append("ok %d %s" % (idx, ok_line(a, quiet, full, message)[3:]))
+        oks.append("ok %d %s%s" % (idx, ok_line(a, quiet, full, message)[3:],
+                                   " (retry)" if RETRIES[0] > before else ""))
         try:
             new_rows, plus, minus, tilde, _ = refresh(st, tkey, targs, timeout)
         except Fail as f:

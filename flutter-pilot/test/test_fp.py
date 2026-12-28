@@ -1222,5 +1222,64 @@ class TestWarnings(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestRetry(unittest.TestCase):
+    """A route animation can make the first tap come back as a failed extension."""
+
+    FAKE = """#!/usr/bin/env python3
+import os, sys
+argv = sys.argv[1:]
+state = os.environ["FAKE_ONCE_STATE"]
+n = 0
+try:
+    with open(state) as f:
+        n = int(f.read().strip() or 0)
+except OSError:
+    n = 0
+if "get-interactive-elements" in argv:
+    sys.stdout.write(open(os.environ["FAKE_SCREEN"]).read())
+    sys.exit(0)
+if n == 0:
+    with open(state, "w") as f:
+        f.write("1")
+    sys.stderr.write("Error: Extension marionette.tap failed\\n")
+    sys.exit(1)
+sys.stdout.write("Tapped element matching: {key: ds_primary_button}\\n")
+sys.exit(0)
+"""
+
+    def test_a_failed_extension_is_retried_once_and_says_so(self):
+        tmp = tempfile.mkdtemp(prefix="fp-retry-")
+        try:
+            fake = os.path.join(tmp, "fake.py")
+            with open(fake, "w") as f:
+                f.write(self.FAKE)
+            os.chmod(fake, 0o755)
+            env = dict(os.environ)
+            env.update({
+                "FP_MARIONETTE": fake,
+                "FP_STATE": os.path.join(tmp, "state.json"),
+                "FAKE_SCREEN": SCREEN,
+                "FAKE_ONCE_STATE": os.path.join(tmp, "once"),
+            })
+            subprocess.run([sys.executable, SCRIPT, "use", "http://127.0.0.1:8181/AbC=/"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p = subprocess.run([sys.executable, SCRIPT, "tap", "--key", "ds_primary_button"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out = p.stdout.decode()
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("ok ds_primary_button (retry)", out)
+
+            # a failure that is not a transient extension error is not retried
+            os.unlink(os.path.join(tmp, "once"))
+            env["FP_MARIONETTE"] = FAKE
+            env["FAKE_ERROR"] = "no element found matching"
+            p = subprocess.run([sys.executable, SCRIPT, "tap", "--key", "nope"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("no element found matching", p.stderr.decode())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
