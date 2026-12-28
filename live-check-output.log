@@ -1,0 +1,134 @@
+=== flutter: Flutter 3.50.4 • channel stable • https://github.com/flutter/flutter.git
+=== marionette: /home/runner/.pub-cache/bin/marionette
+=== endpoint 1: flutter test --start-paused
+    service line: The Dart VM service is listening on http://127.0.0.1:45251/GxiaFbb4Izk=/
+    service line: The Flutter DevTools debugger and profiler is available at: http://127.0.0.1:45251/GxiaFbb4Izk=/devtools/?uri=ws://127.0.0.1:45251/GxiaFbb4Izk=/ws
+=== endpoint 1: URI http://127.0.0.1:45251/GxiaFbb4Izk=/
+--- endpoint 1: fp use | exit 0 | 40 chars | 43 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py use http://127.0.0.1:45251/GxiaFbb4Izk=/
+    tgt=http://127.0.0.1:45251/GxiaFbb4Izk=/
+--- endpoint 1: fp snap | exit 1 | 141 chars | 224 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py snap
+    err: Exception: No isolate found with ext.flutter.marionette.getLogs extension. Make sure the Flutter app has marionette_flutter initialized.
+=== endpoint 1: the URI answers but fp snap failed; this endpoint cannot drive the app
+=== endpoint 2: no DISPLAY, so chrome runs under xvfb-run
+=== endpoint 2: xvfb-run -a flutter run -d chrome --web-port 8080
+    service line: A Dart VM Service on Chrome is available at: http://127.0.0.1:39731/ucdgzK_y9V4=
+    service line: The Flutter DevTools debugger and profiler on Chrome is available at: http://127.0.0.1:39731/ucdgzK_y9V4=/devtools/?uri=ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+=== endpoint 2: URI ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+--- endpoint 2: fp use | exit 0 | 40 chars | -775 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py use ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+    tgt=ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+--- endpoint 2: fp snap | exit 0 | 171 chars | 317 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py snap
+    snap 5/14
+    #1 ListTile key=row_1 "First row"
+    #2 ListTile key=row_2 "Second row"
+    #3 ListTile key=row_3 "Third row"
+    #4 ElevatedButton key=open_form "Open form"
+    #5 Text "Home"
+=== driving ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+=== driving ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+--- fp use | exit 0 | 40 chars | 78 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py use ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+    tgt=ws://127.0.0.1:39731/ucdgzK_y9V4=/ws
+--- fp snap | exit 0 | 171 chars | 252 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py snap
+    snap 5/14
+    #1 ListTile key=row_1 "First row"
+    #2 ListTile key=row_2 "Second row"
+    #3 ListTile key=row_3 "Third row"
+    #4 ElevatedButton key=open_form "Open form"
+    #5 Text "Home"
+--- fp find | exit 0 | 33 chars | 40 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py find First row
+    #1 ListTile key=row_1 "First row"
+--- tap by selector | exit 0 | 128 chars | 707 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py tap --key open_form
+    ok open_form
+    full 4
+    #6 TextField key=email_field lbl=Email
+    #7 ElevatedButton key=submit "Submit"
+    #8 BackButton
+    #9 Text "Sign in"
+--- type by selector | exit 0 | 28 chars | 811 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py type --key email_field a@b.io
+    ok email_field
+    ~ #6 "a@b.io"
+--- fp run two steps | exit 0 | 168 chars | 700 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py run tap --key submit; key enter
+    ok 1 submit
+    ok 2 key enter
+    ! step 2 (key) changed nothing
+    full 4
+    #10 Text key=welcome "Welcome, Ahmed"
+    #11 Text key=balance "Balance: 500"
+    #8 BackButton
+    #12 Text "Done"
+--- fp snap after run | exit 0 | 110 chars | 256 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py snap
+    snap 4
+    #10 Text key=welcome "Welcome, Ahmed"
+    #11 Text key=balance "Balance: 500"
+    #8 BackButton
+    #12 Text "Done"
+=== record a flow with --success
+--- test init | exit 0 | 890 chars | 43 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py test init /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/live-check/app --patrol-source pub
+    pubspec.yaml: added (added patrol (pub) to dev_dependencies)
+    pubspec.yaml: added (added the patrol section (app_name live_check))
+    --- pubspec.yaml
+    +++ pubspec.yaml
+    @@ -14,4 +14,5 @@
+     
+     dev_dependencies:
+    +  patrol: ^4.12.0
+       flutter_test:
+         sdk: flutter
+    @@ -19,2 +20,5 @@
+     flutter:
+       uses-material-design: true
+    +
+    +patrol:
+    +  app_name: live_check
+    patrol_test/: added
+    .gitignore: added (patrol_test/)
+    patrol_cli: warn (missing; run: dart pub global activate patrol_cli)
+    warn: could not detect patrol.android.package_name, patrol.ios.bundle_id; add it by hand if you test that platform
+    test init: changed
+    next: flutter pub get
+    app widget: LiveCheckApp from package:live_check/main.dart
+    preflight: app=/home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/live-check/app device=- source=pub
+    preflight: no device stored; pass --device ID to fp test init or fp test run to pin one
+--- record start | exit 0 | 9 chars | 41 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py test record login --success Welcome, Ahmed
+    rec login
+--- back to the form | exit 0 | 125 chars | 749 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py back
+    ok back
+    full 4
+    #13 TextField key=email_field "a@b.io"
+    #14 ElevatedButton key=submit "Submit"
+    #8 BackButton
+    #15 Text "Sign in"
+--- record step: submit | exit 0 | 120 chars | 472 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py tap --key submit
+    ok submit
+    full 4
+    #16 Text key=welcome "Welcome, Ahmed"
+    #17 Text key=balance "Balance: 500"
+    #8 BackButton
+    #18 Text "Done"
+--- record stop | exit 0 | 73 chars | 43 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py test stop
+    saved login: 2 steps
+    next: fp test replay login   (or: fp test gen login)
+--- replay | exit 0 | 136 chars | 1393 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py test replay login --verbose
+    ok step 1 (back): Back button pressed, route was popped
+    ok step 2 (tap): Tapped element matching: {key: submit}
+    pass login (1s, 2 steps)
+--- state | exit 0 | 73 chars | 44 ms
+    $ python3 /home/runner/work/Flutter-Skills-Workflow/Flutter-Skills-Workflow/flutter-pilot/scripts/flutter_pilot.py state
+    tgt=uri:ws://127.0.0.1:39731/ucdgzK_y9V4=/ws refs=4 age=0s last=ok submit
+=== DONE
