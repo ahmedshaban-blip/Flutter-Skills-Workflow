@@ -14,6 +14,8 @@ LAST_RC=1
 
 say() { echo "=== $*" | tee -a "$LOG"; }
 
+touch "$ROOT/live-test.log" "$ROOT/live-web.log" "$ROOT/live-pubget.log"
+
 run() {                       # run <label> <command...>
   local label=$1; shift
   local out rc start end chars

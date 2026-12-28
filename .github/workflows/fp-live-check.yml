@@ -101,7 +101,8 @@ jobs:
           set -e
           git config user.name "fp live check"
           git config user.email "actions@users.noreply.github.com"
+          touch live-check-output.log live-check-summary.md
           git checkout -B live-check-log "$GITHUB_SHA"
-          git add -f live-check-output.log live-check-summary.md live-test.log live-web.log || true
-          git commit -m "fp live check $GITHUB_RUN_ID: $(grep -m1 -E '^=== endpoint [12] up' live-check-output.log || echo no endpoint)" -- live-check-output.log live-check-summary.md || echo "nothing to publish"
+          git add -f live-check-output.log live-check-summary.md
+          git commit -m "fp live check $GITHUB_RUN_ID" -- live-check-output.log live-check-summary.md
           git push --force origin live-check-log
