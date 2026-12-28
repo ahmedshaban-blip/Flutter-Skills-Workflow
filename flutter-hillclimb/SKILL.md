@@ -7,12 +7,18 @@ description: Improve one Flutter screen in reversible rounds, using screenshots 
 
 A small loop, no council, no delegation, no extra model accounts:
 
-1. You capture the screen (automatically scrolling full scrollable pages with exact 0px overlap, plus any configured BottomSheets, Dialogs, or inline interactive states) from the emulator or a real phone.
+1. You capture the screen (automatically scrolling full scrollable pages with exact 0px overlap — Pillow is what makes that exact, see Requirements — plus any configured BottomSheets, Dialogs, or inline interactive states) from the emulator or a real phone.
 2. A **separate chat session** — the user's other model window — sees only the images plus a brief: it scores the screen once at the baseline and, in each later round, makes one blind before/after comparison.
 3. The local script `scripts/hillclimb.py` tallies the reply, compares before/after blindly, gates on named regressions, and prints keep or revert.
 4. You keep the change or revert the commits. Never patch a losing change forward.
 
 You do the building. You never produce a score.
+
+## Requirements
+
+- **Python 3.9+**, standard library only (the script compiles and runs on 3.9, 3.10, 3.11 and 3.12).
+- **`adb` on PATH** to capture from Android. Not needed when the images come from golden/widget tests.
+- **Pillow for exact scroll capture.** It is what produces the seamless 0px-overlap pages and the stitched preview. Without it the climb still runs, but scroll capture is **approximate**: pages are sliced at fixed offsets, so they may overlap or leave a gap, and the script prints `APPROXIMATE_SCROLL` at capture time. Install with `python3 -m pip install Pillow`. Pillow also powers the upload downscale (`hc size`), the diff heatmap and the light/dark duplicate check; without it those degrade instead of failing.
 
 ## Setup (ask once, then work)
 
@@ -21,7 +27,7 @@ Ask for these together and wait for the answers before capturing or editing:
 - The screen and the route that opens it. Exclusions. The complaint in the user's own words. Languages and target sizes. Which states matter (empty, loading, error, long text, RTL if the app ships Arabic, plus any BottomSheets, Dialogs, or expandable widgets inside the screen).
 - **Reviewer Mode**: let the user choose one of three modes:
   1. `manual` (default) — user pastes into a fresh external chat window (strongest independence).
-  2. `api` — automated vision API call (`--api gemini|openai|openrouter`).
+  2. `api` — automated vision API call. The provider is inferred from whichever key is in the environment (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`); `--api gemini|openai|openrouter` names one explicitly. With no key and no `--api`, the run stops with an actionable message instead of waiting for a manual paste.
   3. `subagent` — orchestrator spawns a **fresh, isolated read-only subagent per pass** (no code, no diff, no git, no round number, images + prompt file only) and lets the user choose a distinct `--subagent-model` (e.g. `pro` vs `flash` to separate judge and builder tiers).
 - **Reload Method** (how code edits are recompiled & reloaded between rounds — let the user choose):
   1. `flutter-run` (recommended on Windows, 100% automatic) — user stops external IDE Run & Debug; orchestrator runs `flutter run -d <device>` as a background daemon and sends `r` (Hot Reload) / `R` (Hot Restart) to its stdin after every edit (full host recompile in <1s, zero manual clicks).
@@ -135,7 +141,8 @@ Before the first capture, send the reviewer **one** image and ask what it shows.
 
 Run the script; do not hand-build folders or copy files around. `start` plans (first time only), captures
 (with `--scroll auto` by default: automatically detects vertical `scrollable="true"` Flutter containers, locks
-their exact `bounds`, and slices seamless 0px-overlap pages up to 5 extra viewports), writes the prompt, and
+their exact `bounds`, and slices seamless 0px-overlap pages up to 5 extra viewports — exact overlap needs
+Pillow, without it the slices are approximate and the script says `APPROXIMATE_SCROLL`), writes the prompt, and
 prints the single command that comes next.
 
 Preferred: the `hc` wrapper in the skill folder, which knows the python path and the run dir (`hc` on macOS/Linux, `hc.cmd` on Windows).
@@ -153,6 +160,9 @@ hc start --scroll N [--stitch]             # force up to N exact 0px-overlap pag
 hc start --resume --scroll [N]             # continue scrolling from last saved position
 hc start --strict-delta | --all-states     # override default delta filter (changed states + base screen context)
 hc start --api gemini                      # optional automated vision API (user-chosen; uses GEMINI_API_KEY)
+hc start --reviewer-mode api               # same, but the provider is inferred from the key that is set
+hc start --golden-from test/goldens        # stage golden/widget-test images into shots/<label>/<theme>/ and judge them
+hc start --golden                          # judge images you already staged in shots/<label>/<theme>/
 hc start --label final                     # optional final score, reusing the last kept captures
 hc finish 0 <reply-file>                   # the baseline score (the only per-round score)
 hc finish <round> --compare <reply-file>   # the blind A/B verdict -> keep or revert
@@ -195,7 +205,7 @@ Do not ask the user to choose criteria keys per round, edit JSON, or assemble pa
 they answer are the ones at setup, and the only manual step per pass is carrying the reply back.
 
 Optional automation:
-- `--api gemini|openai|openrouter` dispatches the brief to a vision API (keys from `GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`) and saves the reply itself. The judge must not share the builder's model family: set `HILLCLIMB_ORCHESTRATOR` (e.g. `gemini`, `codex`, `claude-code`) and the script refuses a judge from the same family.
+- `--api gemini|openai|openrouter` dispatches the brief to a vision API (keys from `GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`) and saves the reply itself. `--reviewer-mode api` does the same without naming a provider: it uses whichever key is set, and stops with a clear message when none is. The judge must not share the builder's model family: set `HILLCLIMB_ORCHESTRATOR` (e.g. `gemini`, `codex`, `claude-code`) and the script refuses a judge from the same family.
 - `--reviewer-mode subagent --subagent-model <model>` (e.g. `pro` vs `flash`) prints a machine-friendly `SUBAGENT REVIEWER DISPATCH` block instead of pausing for clipboard paste. When active, the orchestrator MUST launch a **fresh, isolated read-only subagent per pass** (`invoke_subagent` with `TypeName: "research"` and `Model: <subagent_model>`), giving it **ONLY** the prompt text from `prompt_file` and the resized image paths (`images_dir` or `folder_A` + `folder_B`) — never code, diffs, round numbers, or hints — save its JSON reply to `save_reply_to`, run `hc finish`, apply edits, run `hc reload` (which triggers 0-token Hot Reload + `hc nav run`), and loop automatically until budget or stop condition.
 
 **Keep** only if the reviewer picked the new capture in the blind comparison **and** named no regression in it.
@@ -248,11 +258,11 @@ Report in [references/reporting.md](references/reporting.md) format: the reviewe
 
 | File | Holds |
 | --- | --- |
-| `scripts/hillclimb.py` | plan, discover, state, capture (auto-scroll + exact 0px overlap), prompt, tally, blind compare, lint, diff. Standard library only (+ optional Pillow). |
+| `scripts/hillclimb.py` | plan, discover, state, capture (auto-scroll + exact 0px overlap), prompt, tally, blind compare, lint, diff. Standard library only; Pillow is required for exact 0px-overlap scroll capture and optional everywhere else. |
 | `assets/score.md` | The scoring prompt, used only for the baseline and the optional final. |
 | `assets/compare.md` | The blind A/B prompt. |
 | `assets/skeptic.md` | The skeptical follow-up prompt for a contested round. |
-| `references/capture.md` | Flutter capture per platform: adb, iOS simulator, Flutter tests, golden tests. |
+| `references/capture.md` | Flutter capture per platform: adb, iOS simulator, Flutter tests, golden tests, and the exact staging path `--golden` reads. |
 | `references/behavior-pass.md` | What screenshots cannot show. |
 | `references/reporting.md` | Report shapes. |
 | `references/unscored.md` | The no-reviewer route: a concrete Flutter design checklist. |

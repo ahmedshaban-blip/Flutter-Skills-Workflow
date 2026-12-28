@@ -30,7 +30,7 @@ mkdir -p .agents/skills && cp -R flutter-hillclimb .agents/skills/
 python3 /path/to/flutter-hillclimb/scripts/hillclimb.py --help
 ```
 
-المتطلبات: Python 3.9+ · `adb` على الـPATH (لو هتلتقط من أندرويد) · Pillow اختياري (لتصغير الصور وdiff heatmap).
+المتطلبات: Python 3.9+ · `adb` على الـPATH (لو هتلتقط من أندرويد) · **Pillow مطلوب للـscroll capture المظبوط**: هو اللي بيعمل الصفحات بـ0px overlap بالظبط والـstitch. من غيره كل حاجة تانية شغالة عادي، بس الـscroll بيبقا تقريبي (الصفحات بتتقطع على مسافات ثابتة، فممكن تتراكب أو يبقا بينها فراغ) والسكربت بيطبع `APPROXIMATE_SCROLL` وقت التصوير. التركيب: `python3 -m pip install Pillow`.
 
 ## الاستخدام: أمر واحد كل مرة
 
@@ -126,7 +126,7 @@ hc status
 
 | ملف | فيه إيه |
 |---|---|
-| `references/capture.md` | أوامر الالتقاط لكل منصة: adb، iOS simulator، واختبارات Flutter وgolden tests |
+| `references/capture.md` | أوامر الالتقاط لكل منصة: adb، iOS simulator، واختبارات Flutter وgolden tests، ومسار تجهيز صور الـgolden بالظبط |
 | `references/behavior-pass.md` | اللي الصور مش بتوريه: كيبورد، TalkBack، 320dp، text scale، RTL، شيتات مع الكيبورد |
 | `references/reporting.md` | شكل التقرير |
 | `references/unscored.md` | مسار من غير مُحكِّم: checklist تصميم Flutter عملي |

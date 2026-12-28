@@ -37,6 +37,7 @@ hc - Flutter UI hillclimb
   hc reload [--restart] [--emu|--device]        0-token Hot Reload (VM Service) + return to screen
   hc start                                      capture base + configured states, write prompt, print next command
   hc start --screen "Checkout" --criteria "clarity,layout,spacing"    (first time only)
+  hc start --golden-from DIR                    stage golden/widget-test images into shots/<label>/<theme>/
   hc start --label final                        final score, reusing the last kept captures
   hc lint [--path lib] [--strict]               free design lint before capturing (0 tokens)
   hc finish 0 <reply>                           the baseline score

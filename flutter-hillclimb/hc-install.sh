@@ -43,5 +43,19 @@ if [ "$want_alias" = 1 ]; then
   done
 fi
 
+# Pillow is what makes scroll capture exact (seamless 0px-overlap pages). Everything else runs without it.
+PY=""
+if command -v python3 >/dev/null 2>&1; then PY=python3
+elif command -v python >/dev/null 2>&1; then PY=python
+fi
+if [ -n "$PY" ]; then
+  if "$PY" -c 'import PIL' >/dev/null 2>&1; then
+    echo "Pillow: installed ($("$PY" -c 'import PIL; print(getattr(PIL, "__version__", "unknown"))')) - exact 0px-overlap scroll capture is on"
+  else
+    echo "Pillow: NOT installed - scroll capture will be APPROXIMATE (pages may overlap or leave a gap)."
+    echo "        exact 0px-overlap pages need it:  $PY -m pip install Pillow"
+  fi
+fi
+
 echo
 echo "try:  hc --help"

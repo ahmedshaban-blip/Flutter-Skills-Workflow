@@ -70,6 +70,6 @@ H="python3 ~/.gemini/config/skills/flutter-hillclimb/scripts/hillclimb.py"
 $H --help
 ```
 
-المتطلبات: Python 3.9+ · `adb` على الـPATH · Pillow (بس لأمر `size`).
+المتطلبات: Python 3.9+ · `adb` على الـPATH (لو هتلتقط من أندرويد) · Pillow مطلوب للـscroll capture المظبوط (0px overlap + stitch)؛ من غيره الـscroll تقريبي والسكربت بيطبع `APPROXIMATE_SCROLL` وقت التصوير. التركيب: `python3 -m pip install Pillow`.
 
 عايز تحطها في المشروع بدل الـglobal؟ استخدم `.agents/skills/` زي فوق.

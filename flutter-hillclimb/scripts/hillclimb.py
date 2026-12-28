@@ -215,6 +215,15 @@ def _has_pillow():
         return False
 
 
+def _pillow_version():
+    """Installed Pillow version string, or None when Pillow is missing."""
+    try:
+        import PIL
+    except ImportError:
+        return None
+    return getattr(PIL, "__version__", "unknown")
+
+
 def _collect_images(base_dir):
     found = []
     if os.path.isdir(base_dir):
@@ -226,6 +235,41 @@ def _collect_images(base_dir):
                     found.append((rel, full))
     found.sort(key=lambda x: x[0])
     return found
+
+
+def _golden_theme_for(rel_path):
+    """Theme of a staged golden image: a light/dark folder in the path wins, then the file name."""
+    parts = [p for p in re.split(r"[\\/]", rel_path) if p]
+    for part in parts[:-1]:
+        if part.lower() in ("light", "dark"):
+            return part.lower()
+    name = parts[-1].lower() if parts else ""
+    if "dark" in name or "night" in name:
+        return "dark"
+    if "light" in name or "day" in name:
+        return "light"
+    return "light"
+
+
+def _stage_golden_images(src_dir, dst_dir):
+    """Copy golden/widget-test images into shots/<label>/<theme>/ and return [(theme, path)].
+
+    This is the layout `--golden` reads: shots/<label>/<theme>/<file>.png. The theme comes from a
+    light/dark folder in the source path, else from the file name (…-light.png / …-dark.png), else light.
+    """
+    if not os.path.isdir(src_dir):
+        die(f"--golden-from: {src_dir} is not a directory")
+    staged = []
+    for rel, full in _collect_images(src_dir):
+        theme = _golden_theme_for(rel)
+        flat = rel.replace(os.sep, "_").replace("/", "_")
+        out = os.path.join(dst_dir, theme, flat)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copy2(full, out)
+        staged.append((theme, out))
+    if not staged:
+        die(f"--golden-from: no .png/.jpg images under {src_dir}")
+    return staged
 
 
 def _prepare_upload_dir(src_dir, dst_dir, max_side=1100, only_rels=None):
@@ -412,6 +456,8 @@ def cmd_plan(args):
             "reviewer": (
                 f"isolated subagent ({subagent_model or 'pro'}), fresh session, images + prompt only"
                 if eff_reviewer == "subagent"
+                else "vision API judge, one automated call per round"
+                if eff_reviewer == "api"
                 else "external vision pass, fresh chat, one per round"
             ),
         }
@@ -424,7 +470,16 @@ def cmd_plan(args):
         print(f"locales  : {', '.join(cfg['locales'])}")
     rm = cfg.get("reviewer_mode") or "manual"
     sm = cfg.get("subagent_model") or ""
-    print(f"reviewer : {rm}" + (f" (model: {sm})" if rm == "subagent" and sm else ""))
+    if rm == "subagent":
+        print("reviewer : subagent" + (f" (model: {sm})" if sm else ""))
+    elif rm == "api":
+        detected = _detect_api_providers()
+        print("reviewer : api" + (
+            f" (provider: {detected[0][0]} via {detected[0][1]})" if detected
+            else " (no key set yet: GEMINI_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY)"
+        ))
+    else:
+        print(f"reviewer : {rm}")
     rel = cfg.get("reload_method") or "manual"
     uri = cfg.get("vm_service_uri") or ""
     print(f"reload   : {rel}" + (f" ({uri})" if rel == "dds" and uri else ""))
@@ -435,6 +490,11 @@ def cmd_plan(args):
         print(f"nav_steps: {len(cfg['nav_steps'])} step(s)")
     print(f"budget   : {cfg['rounds']} rounds")
     print(f"shots go : {os.path.join(root, 'shots')}/<label>/<theme>/")
+    pillow_ver = _pillow_version()
+    print(
+        f"pillow   : {pillow_ver} (exact 0px-overlap scroll capture)" if pillow_ver
+        else "pillow   : MISSING - scroll capture will be APPROXIMATE; `pip install Pillow` for exact pages"
+    )
 
 
 def cmd_settle(args):
@@ -710,10 +770,12 @@ def cmd_discover(args):
         fills = " ".join(f'--fill "#{e["index"]}=sample{i + 1}"' for i, e in enumerate(input_items[:3]))
         cta_idx = next_cta["index"]
         print("\nMulti-step form detected (editable field(s) + forward CTA). To capture the next step automatically:")
-        print(f"  {nxt('state', root, f'add \"step-2\" --pick {cta_idx} {fills} --hide-keyboard --reset back')}")
+        state_args = f'add "step-2" --pick {cta_idx} {fills} --hide-keyboard --reset back'
+        print(f"  {nxt('state', root, state_args)}")
     else:
         print("\nTo register a state (e.g. a BottomSheet, Dialog, or expandable card):")
-        print(f"  {nxt('state', root, 'add \"<state-name>\" --pick 1 --reset back')}")
+        state_args = 'add "<state-name>" --pick 1 --reset back'
+        print(f"  {nxt('state', root, state_args)}")
 
 
 def _parse_rel_pair(raw):
@@ -2501,7 +2563,13 @@ def cmd_shots(args):
     want_scroll = (scroll_mode == "auto") or (scroll_steps > 0) or resume or want_stitch
     use_exact = want_scroll and _has_pillow()
     if want_scroll and not use_exact:
-        print("WARNING: Pillow not installed; using approximate scroll. Run `pip install Pillow` for exact 0px-overlap pages.", file=sys.stderr)
+        print(
+            "APPROXIMATE_SCROLL: Pillow is not installed, so this scroll capture is APPROXIMATE - pages are "
+            "sliced at fixed offsets, so they may overlap or leave a gap between pages, and the exact "
+            "0px-overlap stitch is off. Install it with `pip install Pillow` for exact pages; the rest of "
+            "the climb (screenshots, prompts, tally) works without it.",
+            file=sys.stderr,
+        )
 
     manifest_path = os.path.join(out_dir, "manifest.json")
     existing_manifest = load(manifest_path, {}) if resume else {}
@@ -2865,6 +2933,42 @@ def _call_vision_api(provider, prompt_text, image_entries, model=None, api_url=N
 
 # ---------- save / diff ----------
 
+def _detect_api_providers():
+    """[(provider, env_var)] for every vision-API key present in the environment, in a fixed order."""
+    found = []
+    for provider, env_var in (
+        ("gemini", "GEMINI_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+        ("openrouter", "OPENROUTER_API_KEY"),
+    ):
+        if (os.environ.get(env_var) or "").strip():
+            found.append((provider, env_var))
+    return found
+
+
+def _resolve_api_provider(explicit):
+    """Provider for reviewer_mode=api: --api wins, else whichever API key is in the environment.
+
+    reviewer_mode=api must never degrade into a mode that silently does nothing: with no key and no
+    --api it stops with an actionable message instead of printing the manual paste instructions.
+    """
+    if explicit:
+        return explicit
+    detected = _detect_api_providers()
+    if not detected:
+        die("reviewer_mode=api needs a vision API key: set GEMINI_API_KEY, OPENAI_API_KEY or "
+            "OPENROUTER_API_KEY, pass --api gemini|openai|openrouter, or switch to "
+            "--reviewer-mode manual|subagent. Nothing was captured or judged.")
+    provider, env_var = detected[0]
+    if len(detected) > 1:
+        others = ", ".join(name for _, name in detected)
+        print(f"reviewer_mode api: several keys are set ({others}); using {provider} ({env_var}). "
+              "Pass --api to pick another.")
+    else:
+        print(f"reviewer_mode api: using {provider} ({env_var}).")
+    return provider
+
+
 def extract_json(text):
     blocks = re.findall(r"```json\s*(.*?)```", text, re.S) or re.findall(r"```\s*(\{.*?\})\s*```", text, re.S)
     candidate = blocks[-1] if blocks else text
@@ -3184,9 +3288,12 @@ def _format_subagent_action(root, label, is_compare, subagent_model):
 def cmd_start(args):
     root = args.run_dir
     label_hint = getattr(args, "label", None)
-    if label_hint != "final" and not args.golden and not shutil.which("adb"):
+    golden_from = getattr(args, "golden_from", None)
+    use_golden = bool(getattr(args, "golden", False) or golden_from)
+    if label_hint != "final" and not use_golden and not shutil.which("adb"):
         die("adb is not on PATH, so there is nothing to capture from. Install platform-tools, "
-            "or capture with golden tests and pass --golden (see references/capture.md).")
+            "or stage images from golden/widget tests and pass --golden (or --golden-from <dir>); "
+            "references/capture.md has the exact staging path.")
     if not os.path.exists(os.path.join(root, "config.json")):
         if not (args.screen and args.criteria):
             die('first run needs --screen "..." and --criteria "a,b,c". After that they are remembered.')
@@ -3204,6 +3311,9 @@ def cmd_start(args):
         print()
     cfg = load(os.path.join(root, "config.json"), {})
     eff_reviewer_mode = getattr(args, "reviewer_mode", None) or cfg.get("reviewer_mode") or "manual"
+    api_provider = getattr(args, "api", None)
+    if eff_reviewer_mode == "api":
+        api_provider = _resolve_api_provider(api_provider)
     eff_subagent_model = getattr(args, "subagent_model", None) or cfg.get("subagent_model") or "pro"
     label = str(label_hint or pick_label(root))
     is_final = label == "final"
@@ -3216,7 +3326,12 @@ def cmd_start(args):
 
     if is_final:
         print("--final: reusing the last kept captures; no new capture")
-    elif args.golden:
+    elif golden_from:
+        staged = _stage_golden_images(golden_from, os.path.join(root, "shots", label))
+        themes_seen = ", ".join(sorted({theme for theme, _ in staged}))
+        print(f"--golden-from: staged {len(staged)} image(s) from {golden_from} into "
+              f"{os.path.join(root, 'shots', label)}/ ({themes_seen})")
+    elif getattr(args, "golden", False):
         print(f"--golden: using the images already in {os.path.join(root, 'shots', label)}/")
     else:
         cmd_shots(argparse.Namespace(
@@ -3227,7 +3342,7 @@ def cmd_start(args):
         ))
     print()
 
-    no_clip = args.no_clip or bool(args.api) or (eff_reviewer_mode == "subagent")
+    no_clip = args.no_clip or bool(api_provider) or (eff_reviewer_mode in ("subagent", "api"))
     all_states = bool(getattr(args, "all_states", False))
     strict_delta = bool(getattr(args, "strict_delta", False))
 
@@ -3242,8 +3357,8 @@ def cmd_start(args):
             run_dir=root, label=label, compare=kept, no_clip=no_clip,
             all_states=all_states, strict_delta=strict_delta,
         ))
-        if args.api:
-            _run_api_compare(root, label, kept, args.api, args.api_model, args.api_url, fast=True)
+        if api_provider:
+            _run_api_compare(root, label, kept, api_provider, args.api_model, args.api_url, fast=True)
             return
         if eff_reviewer_mode == "subagent":
             print(_format_subagent_action(root, label, True, eff_subagent_model))
@@ -3261,17 +3376,17 @@ def cmd_start(args):
         run_dir=root, label=label, compare=None, no_clip=no_clip,
         shots_label=shots_label, all_states=all_states, strict_delta=strict_delta,
     ))
-    if args.api:
+    if api_provider:
         prompt_path = os.path.join(rd(root, label), "prompt.md")
         prompt_text = open(prompt_path, encoding="utf-8").read()
         imgs = [(rel, full) for rel, full in _collect_images(os.path.join(root, "upload", label))]
-        print(f"\ncalling {args.api} vision API ({len(imgs)} image(s))...")
-        reply_text = _call_vision_api(args.api, prompt_text, imgs, args.api_model, args.api_url)
+        print(f"\ncalling {api_provider} vision API ({len(imgs)} image(s))...")
+        reply_text = _call_vision_api(api_provider, prompt_text, imgs, args.api_model, args.api_url)
         reply_file = os.path.join(rd(root, label), "api-reply.txt")
         open(reply_file, "w", encoding="utf-8").write(reply_text)
         cmd_finish(argparse.Namespace(
             run_dir=root, label=label, reply=reply_file, compare=None, clip=False,
-            kept=args.kept, fast=False, api=args.api, api_model=args.api_model, api_url=args.api_url,
+            kept=args.kept, fast=False, api=api_provider, api_model=args.api_model, api_url=args.api_url,
             no_clip=True, all_states=all_states, strict_delta=strict_delta,
         ))
         return
@@ -4029,7 +4144,8 @@ def main():
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--themes")
     s.add_argument("--locales", help="optional comma-separated locales to switch via ext.hillclimb.setLocale (e.g. en,ar)")
     s.add_argument("--reviewer-mode", choices=["manual", "api", "subagent"],
-                   help="reviewer dispatch mode: manual (default), api, or isolated subagent")
+                   help="reviewer dispatch mode: manual (default), api (vision API; provider inferred from "
+                        "GEMINI_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY, or pass --api), or isolated subagent")
     s.add_argument("--subagent-model", help="model for isolated subagent reviewer (e.g. pro, flash, inherit)")
     s.add_argument("--return-mode", choices=["manual", "hook", "nav-steps", "auto"],
                    help="how to return to the target screen/tab after reload/restart (0 tokens)")
@@ -4099,6 +4215,9 @@ def main():
     s.add_argument("--rounds", type=int, default=4); s.add_argument("--label"); s.add_argument("--themes")
     s.add_argument("--locales", help="optional comma-separated locales via ext.hillclimb.setLocale (e.g. en,ar)")
     s.add_argument("--no-compare", action="store_true"); s.add_argument("--golden", action="store_true")
+    s.add_argument("--golden-from", metavar="DIR",
+                   help="stage golden/widget-test images from DIR into shots/<label>/<theme>/ (theme from a "
+                        "light|dark folder or file name) and judge them; implies --golden")
     s.add_argument("--scroll", nargs="?", const="auto", default="auto",
                    help="scroll mode: auto (default, detects scrollable screens up to 5 pages), 0/off, or N pages")
     s.add_argument("--resume", action="store_true"); s.add_argument("--stitch", action="store_true")
@@ -4114,7 +4233,8 @@ def main():
     s.add_argument("--api", choices=["gemini", "openai", "openrouter"], help="optional automated vision API call")
     s.add_argument("--api-model"); s.add_argument("--api-url")
     s.add_argument("--reviewer-mode", choices=["manual", "api", "subagent"],
-                   help="override configured reviewer mode for this run")
+                   help="override configured reviewer mode for this run (api infers the provider from "
+                        "GEMINI_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY unless --api names one)")
     s.add_argument("--subagent-model", help="override isolated subagent reviewer model (e.g. pro, flash)")
     s.add_argument("--return-mode", choices=["manual", "hook", "nav-steps", "auto"],
                    help="override configured return-to-screen mode")

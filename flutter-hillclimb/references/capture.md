@@ -2,6 +2,12 @@
 
 Same content, same theme, same font scale, same device type in every round. Write down which one you used.
 
+**Pillow is not optional for scroll capture.** `--scroll auto` and `--scroll N` stitch pages with a 0px overlap
+by matching pixel strips, which is Pillow work. Without Pillow the script still captures, but it slices at fixed
+offsets: pages may repeat content or skip a band, and it prints `APPROXIMATE_SCROLL` on stderr at capture time.
+Install it (`python3 -m pip install Pillow`) whenever the screen scrolls. Everything else (single viewport
+captures, prompts, tally) runs without it.
+
 ## Decide the target
 
 | Situation | Use |
@@ -66,6 +72,18 @@ xcrun simctl ui booted appearance dark     # or light
 
 Note on interactive states on iOS Simulator: `xcrun simctl` does not provide a native UI tap or accessibility-tree dump CLI. To automate `BottomSheet` / `Dialog` captures on macOS/iOS without third-party tools, use Flutter widget/golden tests (`tester.tap(...)` + `matchesGoldenFile(...)`) and pass `--golden` to `hc start`.
 
+`simctl` writes a PNG wherever you point it; the climb reads it only from the run directory. Stage it before
+`hc start`:
+
+```sh
+label=0                                   # 0 = baseline, then 1, 1r, 2, ...
+mkdir -p ".hillclimb/ui/shots/$label/light"
+xcrun simctl io booted screenshot ".hillclimb/ui/shots/$label/light/screen.png"
+xcrun simctl ui booted appearance dark
+xcrun simctl io booted screenshot ".hillclimb/ui/shots/$label/dark/screen.png"
+hc start --golden
+```
+
 ## Set the states you will screenshot
 
 Use a fixed launch for each state so every round matches. Three cheap options:
@@ -98,6 +116,44 @@ testWidgets('settings/baseline', (tester) async {
 ```
 
 Update the golden with `flutter test --update-goldens`. Caveat: goldens capture widgets only — no status bar, no system dialogs, and they hide nothing but also show nothing about the real shell. Good for tight iteration, weaker evidence for the reviewer than a real device shot.
+
+## Where staged images have to go (`--golden`, iOS, golden tests)
+
+`hc start --golden` captures nothing. It judges images that are already inside the run directory, at exactly:
+
+```
+.hillclimb/<run>/shots/<label>/<theme>/<any-name>.png
+```
+
+- `<run>` is the run dir. `hc use <dir>` prints the current one; the default is `.hillclimb/ui`.
+- `<label>` is the round the images belong to: `0` for the baseline, then `1`, `1r`, `2`, … Each round gets its
+own folder, and an existing folder is never overwritten.
+- `<theme>` is `light` or `dark`. A folder named `light` or `dark` anywhere under `<label>/` sets the theme.
+  With no such folder the first path segment is used as the theme name, which is almost always wrong, so always
+  put the files in a `light/` or `dark/` folder.
+- `.png`, `.jpg` and `.jpeg` only, at any depth, with any file name. The relative path is the label the reviewer
+  sees next to the image, so name them after the state: `screen.png`, `state-filter-sheet.png`.
+
+Three ways to fill it:
+
+```sh
+# 1. Let the script stage them (recommended). The theme comes from a light|dark folder,
+#    else from the file name (settings-light.png -> light/settings-light.png).
+hc start --golden-from test/goldens        # or --golden-from build/simshots
+
+# 2. Copy by hand.
+mkdir -p .hillclimb/ui/shots/0/light
+cp /tmp/shot.png .hillclimb/ui/shots/0/light/screen.png
+hc start --golden
+
+# 3. Flutter golden tests write into the project first, then stage as in 1.
+flutter test --update-goldens              # writes test/goldens/*.png
+hc start --golden-from test/goldens
+```
+
+`--golden-from` copies, so the project's golden folder is never modified, and it removes the `adb` requirement:
+it works on a CI box with no device attached. Every round needs freshly generated images in its own `<label>/`
+folder; reusing the previous round's folder is what the phantom guard catches as a round that did not land.
 
 ## Golden test diff
 

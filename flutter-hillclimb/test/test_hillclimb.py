@@ -7,6 +7,7 @@ Run from the skill root:
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -765,7 +766,7 @@ class M11InteractiveCaptureMock(Fixture):
             adb_calls.append(args_list)
             return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
-        caps = iter([sheet_img, sheet_img, base_img, base_img, sheet_img, sheet_img, base_img, base_img])
+        caps = iter([sheet_img, base_img, sheet_img, base_img])
         taken = []
 
         with mock.patch.object(hc, "adb", side_effect=fake_adb), \
@@ -1399,12 +1400,13 @@ class TestSubagentAndNavModes(unittest.TestCase):
                 rounds=4, themes="light", locales=None,
                 reviewer_mode="subagent", subagent_model="flash",
                 return_mode="hook", route="/home", base_tab="0",
+                reload_method="dds", vm_service_uri="http://127.0.0.1:9999/",
             ))
         out = io.StringIO()
         with redirect_stdout(out), \
              mock.patch.object(hc, "_pick_single_device", return_value="emulator-5554"), \
              mock.patch.object(hc, "_discover_vm_service", return_value=("http://127.0.0.1:9999/", "9999")), \
-             mock.patch.object(hc, "_vm_service_reload_sources", return_value=True) as mock_reload, \
+             mock.patch.object(hc, "_dds_reload_sources", return_value=(True, "s1.reloadSources")) as mock_reload, \
              mock.patch.object(hc, "cmd_nav") as mock_nav, \
              mock.patch.object(hc, "_cleanup_vm_forward", return_value=None), \
              mock.patch.object(hc.time, "sleep", return_value=None):
@@ -1414,7 +1416,7 @@ class TestSubagentAndNavModes(unittest.TestCase):
             ))
         mock_reload.assert_called_once()
         mock_nav.assert_called_once()
-        self.assertIn("triggered Hot Reload via Dart VM Service", out.getvalue())
+        self.assertIn("triggered Hot Reload + host recompile via DDS", out.getvalue())
 
     def test_format_subagent_action_compare_and_score(self):
         txt_score = hc._format_subagent_action(self.run, "0", False, "pro")
@@ -1426,6 +1428,241 @@ class TestSubagentAndNavModes(unittest.TestCase):
         self.assertIn("folder_A", txt_cmp)
         self.assertIn("folder_B", txt_cmp)
         self.assertIn("--compare", txt_cmp)
+
+
+# ---------- M15: 3.9-3.11 import safety, explicit Pillow requirement, api mode, golden staging ----------
+
+def _fstring_backslash_offenders(path):
+    """(line, expression) for every f-string replacement field that contains a backslash.
+
+    A backslash inside an f-string expression is a SyntaxError before Python 3.12 (PEP 701), which
+    would make the whole module unimportable on the 3.9-3.11 the README promises.
+    """
+    offenders = []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    for lineno, line in enumerate(lines, 1):
+        if "f\"" not in line and "f'" not in line:
+            continue
+        for match in re.finditer(r'''(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])(["'])''', line):
+            quote = match.group(1)
+            i, depth = match.end(), 0
+            while i < len(line):
+                ch = line[i]
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "{":
+                    if line[i:i + 2] == "{{":
+                        i += 2
+                        continue
+                    depth += 1
+                elif ch == "}":
+                    if depth == 0 and line[i:i + 2] == "}}":
+                        i += 2
+                        continue
+                    if depth:
+                        depth -= 1
+                elif ch == quote and depth == 0:
+                    break
+                i += 1
+            body = line[match.end():i]
+            k = 0
+            while k < len(body):
+                if body[k] != "{" or body[k:k + 2] == "{{":
+                    k += 1 if body[k] != "{" else 2
+                    continue
+                d, m = 1, k + 1
+                while m < len(body) and d:
+                    if body[m] == "\\":
+                        m += 2
+                        continue
+                    if body[m] == "{":
+                        d += 1
+                    elif body[m] == "}":
+                        d -= 1
+                    m += 1
+                expr = body[k + 1:m - 1]
+                if "\\" in expr:
+                    offenders.append((lineno, expr.strip()))
+                k = m
+    return offenders
+
+
+class M15ImportSafetyAndExplicitRequirements(Fixture):
+    def test_no_backslash_inside_an_fstring_expression(self):
+        offenders = _fstring_backslash_offenders(os.path.join(ROOT, "scripts", "hillclimb.py"))
+        self.assertEqual(offenders, [], f"PEP 701-only f-string (breaks import below 3.12): {offenders}")
+
+    def test_multistep_hint_still_prints_the_state_add_command(self):
+        xml_path = self.write("register.xml", MULTISTEP_FORM_XML)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            hc.cmd_discover(hc.argparse.Namespace(run_dir=self.run, xml_file=xml_path, all=False, limit=25))
+        out = buf.getvalue()
+        self.assertIn('add "step-2" --pick 3', out)
+        self.assertIn('--fill "#1=sample1"', out)
+        self.assertIn("--hide-keyboard --reset back", out)
+
+    def _capture(self, err, caps=None):
+        out_dir = os.path.join(self.run, "shots", "0")
+        os.makedirs(out_dir, exist_ok=True)
+        with mock.patch.object(hc.shutil, "which", return_value="/usr/bin/adb"), \
+             mock.patch.object(hc, "_adb_devices", return_value=["emulator-5554"]), \
+             mock.patch.object(hc, "_capture_for_device", return_value=None), \
+             mock.patch.object(hc.sys, "stderr", err), \
+             redirect_stdout(io.StringIO()):
+            hc.cmd_shots(hc.argparse.Namespace(
+                run_dir=self.run, label="0", both=False, emu=False, device=False,
+                scroll="1", resume=False, stitch=False, themes=None, locales=None,
+                keep_duplicate_dark=False,
+            ))
+
+    def test_scroll_capture_says_plainly_when_pillow_is_missing(self):
+        err = io.StringIO()
+        with mock.patch.object(hc, "_has_pillow", return_value=False):
+            self._capture(err)
+        msg = err.getvalue()
+        self.assertIn("APPROXIMATE_SCROLL", msg)
+        self.assertIn("Pillow", msg)
+        self.assertIn("exact", msg)
+
+    def test_no_approximate_warning_when_pillow_is_present(self):
+        err = io.StringIO()
+        with mock.patch.object(hc, "_has_pillow", return_value=True):
+            self._capture(err)
+        self.assertNotIn("APPROXIMATE_SCROLL", err.getvalue())
+
+    def test_plan_names_pillow_readiness(self):
+        buf = io.StringIO()
+        with mock.patch.object(hc, "_pillow_version", return_value=None), redirect_stdout(buf):
+            hc.cmd_plan(hc.argparse.Namespace(
+                run_dir=os.path.join(self.tmp, "run-nopil"), screen="Checkout", criteria="clarity",
+                rounds=2, themes="light",
+            ))
+        self.assertIn("APPROXIMATE", buf.getvalue())
+        buf = io.StringIO()
+        with mock.patch.object(hc, "_pillow_version", return_value="11.0.0"), redirect_stdout(buf):
+            hc.cmd_plan(hc.argparse.Namespace(
+                run_dir=os.path.join(self.tmp, "run-pil"), screen="Checkout", criteria="clarity",
+                rounds=2, themes="light",
+            ))
+        self.assertIn("11.0.0 (exact 0px-overlap scroll capture)", buf.getvalue())
+
+
+class ApiModeInference(unittest.TestCase):
+    """reviewer_mode=api must pick a provider or stop; it may never quietly do nothing."""
+
+    def env(self, **values):
+        base = {"GEMINI_API_KEY": "", "OPENAI_API_KEY": "", "OPENROUTER_API_KEY": ""}
+        base.update(values)
+        return mock.patch.dict(os.environ, base)
+
+    def test_provider_inferred_from_the_only_key_present(self):
+        with self.env(OPENAI_API_KEY="sk-test"):
+            self.assertEqual(hc._detect_api_providers(), [("openai", "OPENAI_API_KEY")])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(hc._resolve_api_provider(None), "openai")
+            self.assertIn("using openai (OPENAI_API_KEY)", buf.getvalue())
+
+    def test_several_keys_picks_one_and_says_so(self):
+        with self.env(GEMINI_API_KEY="g", OPENROUTER_API_KEY="o"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(hc._resolve_api_provider(None), "gemini")
+            self.assertIn("several keys are set", buf.getvalue())
+            self.assertIn("GEMINI_API_KEY, OPENROUTER_API_KEY", buf.getvalue())
+
+    def test_explicit_api_beats_the_environment(self):
+        with self.env(GEMINI_API_KEY="g"):
+            self.assertEqual(hc._resolve_api_provider("openrouter"), "openrouter")
+
+    def test_no_key_and_no_api_stops_with_a_clear_message(self):
+        with self.env():
+            err = io.StringIO()
+            with mock.patch.object(hc.sys, "stderr", err), self.assertRaises(SystemExit):
+                hc._resolve_api_provider(None)
+        msg = err.getvalue()
+        self.assertIn("reviewer_mode=api", msg)
+        self.assertIn("GEMINI_API_KEY", msg)
+        self.assertIn("--api gemini|openai|openrouter", msg)
+
+
+class ApiModeRun(Fixture):
+    def test_api_mode_calls_the_judge_instead_of_asking_for_a_paste(self):
+        make_shots(self.run, "0")
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g", "OPENAI_API_KEY": "",
+                                         "OPENROUTER_API_KEY": ""}), \
+             mock.patch.object(hc, "_call_vision_api", return_value=score_reply()) as judge:
+            code, out = run_cli("start", self.run, "--golden", "--reviewer-mode", "api")
+        self.assertEqual(code, 0, out)
+        judge.assert_called_once()
+        self.assertEqual(judge.call_args[0][0], "gemini")
+        self.assertTrue(self.exists("rounds", "0", "api-reply.txt"))
+        self.assertNotIn("ACTION REQUIRED", out)
+
+    def test_api_mode_without_a_key_fails_before_judging(self):
+        make_shots(self.run, "0")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "OPENAI_API_KEY": "",
+                                          "OPENROUTER_API_KEY": ""}), \
+             mock.patch.object(hc, "_call_vision_api") as judge, \
+             mock.patch.object(hc.sys, "stderr", err):
+            code, _ = run_cli("start", self.run, "--golden", "--reviewer-mode", "api")
+        self.assertNotEqual(code, 0)
+        judge.assert_not_called()
+        self.assertIn("reviewer_mode=api", err.getvalue())
+
+    def test_api_mode_compare_round_uses_the_inferred_provider(self):
+        make_shots(self.run, "0")
+        run_cli("start", self.run, "--golden")
+        run_cli("finish", self.run, "0", self.write("r0.txt", score_reply("clarity,layout", 6)))
+        make_shots(self.run, "1", rgb=(10, 20, 30))
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "OPENAI_API_KEY": "sk-test",
+                                          "OPENROUTER_API_KEY": ""}), \
+             mock.patch.object(hc, "_call_vision_api", return_value=compare_reply("A")) as judge:
+            code, out = run_cli("start", self.run, "--golden", "--reviewer-mode", "api")
+        self.assertEqual(code, 0, out)
+        judge.assert_called_once()
+        self.assertEqual(judge.call_args[0][0], "openai")
+        self.assertTrue(self.exists("rounds", "1", "api-compare-reply.txt"))
+
+
+class GoldenStaging(Fixture):
+    def test_theme_comes_from_a_folder_then_the_file_name(self):
+        self.assertEqual(hc._golden_theme_for("dark/screen.png"), "dark")
+        self.assertEqual(hc._golden_theme_for("shots/light/home.png"), "light")
+        self.assertEqual(hc._golden_theme_for("settings-dark.png"), "dark")
+        self.assertEqual(hc._golden_theme_for("settings_light.png"), "light")
+        self.assertEqual(hc._golden_theme_for("home.png"), "light")
+
+    def test_golden_from_stages_into_shots_label_theme(self):
+        src = os.path.join(self.tmp, "goldens")
+        write_png(os.path.join(src, "settings-light.png"), rgb=(10, 10, 10))
+        write_png(os.path.join(src, "settings-dark.png"), rgb=(200, 200, 200))
+        staged = hc._stage_golden_images(src, os.path.join(self.run, "shots", "0"))
+        self.assertEqual(len(staged), 2)
+        self.assertTrue(os.path.exists(os.path.join(self.run, "shots", "0", "light", "settings-light.png")))
+        self.assertTrue(os.path.exists(os.path.join(self.run, "shots", "0", "dark", "settings-dark.png")))
+
+    def test_golden_from_dies_on_a_directory_without_images(self):
+        empty = os.path.join(self.tmp, "empty")
+        os.makedirs(empty, exist_ok=True)
+        with self.assertRaises(SystemExit):
+            hc._stage_golden_images(empty, os.path.join(self.run, "shots", "0"))
+
+    def test_start_with_golden_from_needs_no_adb_and_judges_the_images(self):
+        src = os.path.join(self.tmp, "goldens")
+        write_png(os.path.join(src, "light", "screen.png"), rgb=(10, 10, 10))
+        write_png(os.path.join(src, "dark", "screen.png"), rgb=(240, 240, 240))
+        with mock.patch.object(hc.shutil, "which", return_value=None):
+            code, out = run_cli("start", self.run, "--golden-from", src)
+        self.assertEqual(code, 0, out)
+        self.assertIn("staged 2 image(s)", out)
+        self.assertIn("dark, light", out)
+        self.assertTrue(self.exists("rounds", "0", "prompt.md"))
+        self.assertTrue(self.exists("shots", "0", "light", "light_screen.png"))
 
 
 # ---------- entry point ----------
