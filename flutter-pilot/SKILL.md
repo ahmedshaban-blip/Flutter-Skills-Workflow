@@ -41,13 +41,18 @@ fp back
 fp key enter            # enter, tab, escape, arrows, a-z; --modifiers control,shift
 fp find save            # matching lines only, from the last snapshot
 fp run "tap #3; type #4 a@b.io; key enter"   # several steps, one diff
+fp snap --scope form    # re-read one subtree; refs outside it still work
 fp state                # what this session remembers
 ```
 
-## Refs
+## Refs and selectors
 
 - A ref (`#3`) is a number, not a key. Never type a key, a bound or a
   coordinate unless a ref cannot work.
+- Already know the element? Skip the snap: every action takes `--key`,
+  `--id`, `--text` or `--type` instead of a ref, and needs no snapshot at
+  all. `fp tap --key save`, `fp type --text Email "a@b.io"`. The `ok` line
+  names the selector, so a batch stays readable.
 - An element keeps its number while it exists, even when its text changes;
   new ones get new numbers, and numbers are never reused. A ref that no
   longer exists is an error, not a guess: `fp snap` again.
@@ -66,6 +71,10 @@ full 21                     most of the screen changed: here is the new screen
 off / out / on   disabled / off screen / toggled on    ! app not in front
 ```
 
+`fp run` reads the screen after each step. A step that fails, or that changes
+nothing, is named where it happened (`! step 2 (tap) changed nothing`) and the
+run stops there, so batching never hides a dead step.
+
 Exit codes: `0` ok, `1` app or connection failure, `2` usage or bad ref.
 Every failure is one line on stderr starting with `err:`.
 
@@ -81,10 +90,22 @@ before any work, and keep the answers with the flow:
 4. patrol source: fork or pub (`fp test init` asks once, then remembers)
 5. a permanent test, or a one-off check (one-off: drive it, generate nothing)
 
+Record every flow with `--success "text that must be on screen at the end"`:
+without it a replay has no end-state check at all and only proves the steps
+ran. `fp test record` and `fp test stop` warn when it is missing.
+
 Then `fp test init`, `record`, `stop`, `replay` (fast check on the live
 `flutter run` session without rebuilding or dropping the VM service URI),
 or `gen` + `run` (permanent Patrol test, stops the active `flutter run` on
-the same device), as `references/patrol.md` lays out. Whenever you create a
+the same device, and says afterwards whether the old endpoint still answers),
+as `references/patrol.md` lays out.
+
+What a `replay` pass proves: every step's selector resolved and ran, the words
+recorded after each step are on screen again (on a visible element, the same
+number of times), and the `--success` text is there at the end. It does not
+prove a value that is not on screen, a number that is not in `--success`,
+state saved behind the screen, or anything a second later. Put the value you
+care about in `--success`, or generate a Patrol test and write a real expect. Whenever you create a
 test folder for the session (such as `patrol_test/`), add it to `.gitignore`
 at the start of the session (`fp test init` does this automatically for
 `patrol_test/`). If `fp test replay`
@@ -98,7 +119,8 @@ plus a report, not a test file.
    returned the change.
 2. Know the sequence? `fp run` it: one command, one diff, no per-step screen.
 3. Snap at the start, and only when the change was `full` or a ref was
-   rejected.
+   rejected. `fp run` reads the screen after every step, so a batch is safe,
+   but each step is still one round trip inside one command.
 4. Never pass `--raw` (the uncompacted listing) unless a listing looks wrong,
    and never echo the screen back to the user: say what you did in one line.
 5. Prefer `fp find` over a fresh snap when you know the words on screen.

@@ -55,7 +55,7 @@ fp snap
 ```
 
 Then `fp tap #3`, `fp type #4 "a@b.io"`, `fp run "tap #3; type #4 hi"`.
-`SKILL.md` is the page an agent reads; it is 124 lines.
+`SKILL.md` is the page an agent reads; it is 153 lines.
 
 ## Tests, only when asked
 
@@ -82,7 +82,7 @@ that about 107. Method: `references/token-budget.md`.
   `fp`, `fp.cmd`, `fp-install.sh` are the wrappers and the installer.
 - `references/` - setup, every flag, the test flow, troubleshooting, the
   measured token numbers. `assets/session-prompt.md` - a prompt to hand an agent.
-- `test/` - 78 tests, no app and no device needed.
+- `test/` - 90 tests, no app and no device needed.
 - `packages/pilot_flutter/` - the app-side package, a renamed fork of
   LeanCode's `marionette_flutter` 1.1.0 (Apache-2.0, see its `NOTICE`). The VM
   service extension names and the wire format are unchanged, so LeanCode's

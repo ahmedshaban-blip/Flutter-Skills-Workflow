@@ -11,7 +11,7 @@ unless you batch with `fp run`. `FP_MARIONETTE` points at a different binary,
 | `fp snap --bounds` | adds `@x,y,wxh` per line | same |
 | `fp snap --no-pair` | one line per element, labels not folded | same |
 | `fp snap --raw` | the untouched listing | same, unparsed |
-| `fp snap --scope KEY` (repeatable) | only inside that key's subtree | `--ancestor-keys` |
+| `fp snap --scope KEY` (repeatable) | only inside that key's subtree; the rest of the screen stays stored, so earlier refs keep working | `--ancestor-keys` |
 | `fp tap <ref>` | `ok #3` + the change | `tap` |
 | `fp type <ref> "text"` | `ok #4` + the change | `enter-text --input` |
 | `fp type --focused "text"` | same, into the focused field | `enter-text --focused` |
@@ -29,7 +29,7 @@ unless you batch with `fp run`. `FP_MARIONETTE` points at a different binary,
 | `fp test record <name>` | `rec <name>` | starts recording the next actions |
 | `fp test stop` | `saved <name>: N steps -> path` | writes `~/.flutter-pilot/flows/<name>.json` |
 | `fp test gen <name>` | `wrote patrol_test/<name>_test.dart: N steps, M lines` | writes the Dart test |
-| `fp test run <name>` | `pass <name> (37s)` or `fail <name> (41s): <assertion>` | `patrol test --target ...` |
+| `fp test run <name>` | a warning that patrol stops `flutter run`, then `pass <name> (37s)` or `fail <name> (41s): <assertion>`, then whether the old endpoint still answers | `patrol test --target ...` |
 | `fp test list` | one line per recorded flow | reads the flows folder |
 | `fp --help` | usage | - |
 
@@ -41,7 +41,9 @@ unless you batch with `fp run`. `FP_MARIONETTE` points at a different binary,
 | `--bounds` | snap, actions | show boxes; off by default because they cost the most |
 | `--no-pair` | snap | do not fold labels into controls |
 | `--raw` | snap | the uncompacted marionette listing |
-| `--scope KEY` | snap | repeatable; only that subtree |
+| `--scope KEY` | snap | repeatable; only that subtree is re-read and printed, everything else stays in the session |
+| `--no-verify` | run | do not flag a step that changed nothing |
+| `--no-coord-check` | test replay | do not check that a recorded point still holds the element it was recorded on |
 | `--ancestor KEY` | actions | repeatable, outermost first; scope the search |
 | `--dry-run` | setup-app, test init | print the diff, write nothing |
 | `--package PATH` | setup-app | a different `pilot_flutter` folder |
@@ -66,7 +68,7 @@ the element is not in it:
 
 A ref is translated to the strongest selector it has: key, then identifier,
 then text when that text is unique on screen, then the element's centre as
-coordinates. Nothing is ever guessed: if none of those exist, `fp` refuses and
+coordinates. A selector on the command line needs no snapshot at all. Nothing is ever guessed: if none of those exist, `fp` refuses and
 tells you what to do.
 
 ## run
@@ -78,8 +80,12 @@ fp run "tap #3; snap; tap #12"        # snap between steps after a navigation
 ```
 
 - One process, one final diff against the screen you started from.
+- The screen is read after **every** step, so a step that fails, or that
+  changes nothing, is named where it happened: `! step 2 (tap) changed nothing`.
+  The per-step reads cost latency, not output: only warnings print.
 - A step whose ref is not in the snapshot refreshes once and retries.
-- A failing step stops the run, prints what changed so far, and exits 1.
+- A failing step stops the run, prints the steps that ran, what changed so
+  far, and exits 1.
 - `snap` as a step refreshes silently; use it when the next step targets the
   new screen.
 

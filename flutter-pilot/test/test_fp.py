@@ -227,7 +227,8 @@ class TestDelta(unittest.TestCase):
         self.assertEqual(lines[0], "ok #3")
         self.assertIn('- #8 Text "Static tile"', lines)
         self.assertIn('+ #22 Text "Primary tapped"', lines)
-        self.assertIn('~ #1 Text key=last_action "Last action: Primary"', lines)
+        # a changed row prints only what changed; the ref already has the type
+        self.assertIn('~ #1 "Last action: Primary"', lines)
         self.assertLess(len(lines), 6, "a small change must not reprint the screen")
 
     def test_verbose_line_has_the_real_message(self):

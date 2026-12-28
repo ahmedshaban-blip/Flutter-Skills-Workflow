@@ -592,12 +592,21 @@ def apply_snapshot(st, tkey, declared, elements):
                 break
     tilde = [r for r in rows
              if r["ident"] in prev_by and state_sig(r) != state_sig(prev_by[r["ident"]])]
+    annotate_changes(tilde, prev_by)
     s["seq"] = seq
     s["els"] = rows
     s["ts"] = time.time()
     s["declared"] = declared
     save_state(st)
     return rows, plus, minus, tilde
+
+
+def annotate_changes(tilde, prev_by):
+    """Remember the old text and state of a changed row, for a one-line diff."""
+    for r in tilde:
+        old = prev_by.get(r["ident"]) or {}
+        r["_was"] = {"text": old.get("text"), "pair": old.get("pair"),
+                     "p": old.get("p") or {}}
 
 
 def diff_against(baseline, rows):
@@ -608,6 +617,7 @@ def diff_against(baseline, rows):
     minus = [r for r in baseline if r["ident"] not in new]
     tilde = [r for r in rows if r["ident"] in old
              and state_sig(r) != state_sig(old[r["ident"]])]
+    annotate_changes(tilde, old)
     return plus, minus, tilde
 
 
@@ -704,6 +714,29 @@ def print_rows(rows, header, want_bounds=False):
         sys.stdout.write(fmt(r, want_bounds) + "\n")
 
 
+def fmt_tilde(r, want_bounds=False):
+    """A changed row prints only what changed; the ref already carries the rest."""
+    was = r.get("_was")
+    if not was or want_bounds:
+        return fmt(r, want_bounds)
+    old = old_text(was)
+    new = row_text(r)
+    parts = ["#%d" % r["ref"]]
+    if new != old:
+        parts.append('"%s"' % shorten(new) if not is_glyph(new) else "-")
+    oldp, p = was.get("p") or {}, r.get("p") or {}
+    for name, label in (("enabled", "off"), ("visible", "out"), ("value", "on"),
+                        ("selected", "on")):
+        if str(p.get(name, "")).lower() != str(oldp.get(name, "")).lower():
+            parts.append(label)
+    return " ".join(parts) if len(parts) > 1 else fmt(r, want_bounds)
+
+
+def old_text(was):
+    t = was.get("text") or ""
+    return t if not is_glyph(t) else (was.get("pair") or "")
+
+
 def print_delta(rows, plus, minus, tilde, want_bounds=False):
     changed = len(plus) + len(minus) + len(tilde)
     if changed == 0:
@@ -717,7 +750,7 @@ def print_delta(rows, plus, minus, tilde, want_bounds=False):
     for r in plus:
         sys.stdout.write("+ " + fmt(r, want_bounds) + "\n")
     for r in tilde:
-        sys.stdout.write("~ " + fmt(r, want_bounds) + "\n")
+        sys.stdout.write("~ " + fmt_tilde(r, want_bounds) + "\n")
 
 
 def snap_header(n, declared):

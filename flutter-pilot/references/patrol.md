@@ -86,9 +86,12 @@ fp test stop
 - One action per command while recording: `fp run` is refused, because a
   batch would give every step the same change to assert.
 - `fp snap`, `fp find` and `fp state` are not recorded.
-- `--success "text"` stores the one thing that must be on screen at the end;
-  `gen` appends it as the last `expect`. `--one-off` marks the flow as a check
-  rather than a test, and `fp test gen` then refuses to write anything.
+- `--success "text"` stores the one thing that must be on screen at the end.
+  **Always pass it.** Without it the flow has no end-state check: replay then
+  proves the steps ran, not that the app ended right, and `record`, `stop` and
+  `replay` all say so. `gen` appends it as the last `expect`. `--one-off`
+  marks the flow as a check rather than a test, and `fp test gen` then
+  refuses to write anything.
 - `--device ID` (on `init`, `record` or `run`) pins the device; the flow keeps
   it and `fp test run` passes `--device` on.
 
@@ -106,6 +109,11 @@ fp test replay login --no-start-check --verbose
 
 - Replays every recorded step and checks each step's `expect` plus the flow's
   `--success` text against the **already-running** `flutter run` session.
+- A check means: the words are on screen, on an element that is not hidden,
+  and as many times as they were when recorded. A recorded coordinate is also
+  checked before it is tapped, so a layout shift fails with `the point 66,310
+  now holds Text "Info", not DsTile "Info"` instead of tapping the wrong row.
+- A screen that settles late is re-read a few times before it fails.
 - Keeps the app open and the VM service URI valid (unlike `patrol test`,
   which builds a separate instrumentation APK and stops `flutter run` on the
   same device).
@@ -114,6 +122,17 @@ fp test replay login --no-start-check --verbose
   (e.g. switch tab or log out) and run `fp test replay <name>` again.
 - Use `replay` during active development (after hot reload/restart); reserve
   `fp test run` (Patrol) for final verification, CI, or native system dialogs.
+
+### What a replay pass proves, and what it does not
+
+It proves: every step's selector resolved and ran, the words recorded after
+each step are on screen again (visible, and the same number of times), and the
+`--success` text is there at the end.
+
+It does not prove: a value that is not on screen, a number that is not in
+`--success`, state saved behind the screen, a value that was already right
+before the step, or anything that changes a second later. For those, put the
+value in `--success` or generate a Patrol test and write a real `expect`.
 
 ## 3. Generate: `fp test gen <name>`
 
@@ -172,8 +191,11 @@ fp test run login                 # --verbose for the whole patrol log
 fp test run login --device emulator-5554
 ```
 
-It runs `patrol test --target patrol_test/<name>_test.dart` in the app folder
-and prints one line:
+It warns first that patrol builds its own APK and stops `flutter run` on the
+same device, then runs `patrol test --target patrol_test/<name>_test.dart` in
+the app folder, prints the verdict, and checks whether the session `fp` was
+using still answers (`session: alive, fp use it again` or `session: dead
+(...); restart flutter run, then fp use the new URI`). One line per fact:
 
 ```
 pass login (37s)

@@ -17,6 +17,21 @@ code.
 | `fp find one` | 77 | 19 |
 | `fp state` | 62 | 16 |
 
+## 0.3.0, measured on the same fixture
+
+The changes that move these numbers: a changed row now prints only what
+changed, a scoped snap keeps the rows outside it, and the run/record warnings
+add lines where they are worth it.
+
+| Payload | 0.2.0 chars | 0.3.0 chars | Why |
+| --- | --- | --- | --- |
+| `fp snap` | 236 | 236 | unchanged |
+| `fp tap #3` (one changed row) | 282 | 269 | the `~` line drops the type and key it already had |
+| `fp run`, three steps | 327 | 384 | one `ok` line per step now carries the step number and the selector |
+| scoped snap, then act on an outside ref, to the same end state | 580, 6 calls, 2 failed | 386, 4 calls, 0 failed | the scoped snap no longer drops the rows it did not read |
+| record + replay a three-step flow | 1434 | 1409 | `saved <name>: 3 steps` no longer prints the flows path |
+| `fp test run` | 1502 | 1573 | warns that patrol stops `flutter run`, and says whether the old endpoint still answers |
+
 One screen read costs 10% of the default listing, and every action after it
 costs about 27 tokens instead of another full screen.
 
