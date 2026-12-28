@@ -9,6 +9,9 @@ on:
   push:
     branches: [skills-v4]
 
+permissions:
+  contents: write
+
 jobs:
   live:
     runs-on: ubuntu-latest
@@ -63,3 +66,38 @@ jobs:
             live-web.log
             live-pubget.log
           if-no-files-found: warn
+
+      - name: summary
+        if: always()
+        run: |
+          LOG=live-check-output.log
+          first_fail=$(grep -m1 -E '^--- .*exit [1-9]' "$LOG" 2>/dev/null || true)
+          {
+            echo "# fp live check"
+            echo
+            echo "- commit: $GITHUB_SHA"
+            echo "- run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- endpoint 1, flutter test --start-paused: $(grep -c 'endpoint 1 up' "$LOG" 2>/dev/null || echo 0) match"
+            echo "- endpoint 2, flutter run -d web-server: $(grep -c 'endpoint 2 up' "$LOG" 2>/dev/null || echo 0) match"
+            echo "- endpoint used: $(grep -m1 -E '^=== endpoint [12] up' "$LOG" 2>/dev/null || echo 'none')"
+            echo "- web: $(grep -c 'endpoint 2 up' "$LOG" 2>/dev/null || echo 0) means pilot_flutter was driven through a web session"
+            echo "- first failing fp command: ${first_fail:-none}"
+            echo "- log lines: $(wc -l < "$LOG" 2>/dev/null || echo 0)"
+            echo
+            echo '## fp commands, one line each'
+            echo '```'
+            grep -E '^--- ' "$LOG" 2>/dev/null || echo 'no command ran'
+            echo '```'
+          } > live-check-summary.md
+          cat live-check-summary.md
+
+      - name: publish the log to the live-check-log branch
+        if: always()
+        run: |
+          set -e
+          git config user.name "fp live check"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout -B live-check-log "$GITHUB_SHA"
+          git add -f live-check-output.log live-check-summary.md live-test.log live-web.log || true
+          git commit -m "fp live check $GITHUB_RUN_ID: $(grep -m1 -E '^=== endpoint [12] up' live-check-output.log || echo no endpoint)" -- live-check-output.log live-check-summary.md || echo "nothing to publish"
+          git push --force origin live-check-log
