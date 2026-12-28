@@ -83,15 +83,16 @@ jobs:
         run: |
           LOG=live-check-output.log
           first_fail=$(grep -m1 -E '^--- .*exit [1-9]' "$LOG" 2>/dev/null || true)
+          used=$(grep -m1 -E '^=== driving ' "$LOG" 2>/dev/null | sed 's/^=== driving //' || true)
           {
             echo "# fp live check"
             echo
             echo "- commit: $GITHUB_SHA"
             echo "- run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "- endpoint 1, flutter test --start-paused: $(grep -c 'endpoint 1 up' "$LOG" 2>/dev/null || echo 0) match"
-            echo "- endpoint 2, flutter run -d web-server: $(grep -c 'endpoint 2 up' "$LOG" 2>/dev/null || echo 0) match"
-            echo "- endpoint used: $(grep -m1 -E '^=== endpoint [12] up' "$LOG" 2>/dev/null || echo 'none')"
-            echo "- web: $(grep -c 'endpoint 2 up' "$LOG" 2>/dev/null || echo 0) means pilot_flutter was driven through a web session"
+            echo "- endpoint that drove the app: ${used:-none}"
+            echo "- candidates tried: $(grep -cE '^=== endpoint [12]: (URI|no VM service)' "$LOG" 2>/dev/null || echo 0)"
+            echo "- fp snap per candidate:"
+            grep -E '^--- endpoint [12]: fp snap' "$LOG" 2>/dev/null | sed 's/^/    /' || echo "    none"
             echo "- first failing fp command: ${first_fail:-none}"
             echo "- log lines: $(wc -l < "$LOG" 2>/dev/null || echo 0)"
             echo
