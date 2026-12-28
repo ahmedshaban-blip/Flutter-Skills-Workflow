@@ -81,16 +81,28 @@ else
 fi
 
 if [ -z "$URI" ]; then
-  say "endpoint 2: flutter run -d web-server"
-  (cd "$APP" && timeout 600 flutter run -d web-server --web-port 8080 \
-     > "$ROOT/live-web.log" 2>&1) &
+  # `-d web-server` only waits: its debug service starts when a browser loads
+  # the page. So drive Chrome, on a virtual display when there is no screen.
+  WEB_ARGS="-d chrome --web-port 8080"
+  WEB_CMD="flutter run $WEB_ARGS"
+  if [ -z "${DISPLAY:-}" ]; then
+    if command -v xvfb-run >/dev/null 2>&1; then
+      WEB_CMD="xvfb-run -a flutter run $WEB_ARGS"
+      say "endpoint 2: no DISPLAY, so chrome runs under xvfb-run"
+    else
+      WEB_CMD="flutter run -d web-server --web-port 8080"
+      say "endpoint 2: no DISPLAY and no xvfb-run, falling back to web-server (which needs a browser to connect)"
+    fi
+  fi
+  say "endpoint 2: $WEB_CMD"
+  (cd "$APP" && timeout 600 $WEB_CMD > "$ROOT/live-web.log" 2>&1) &
   WEB_PID=$!
-  CAND=$(wait_for_uri "$ROOT/live-web.log" 90) || CAND=""
+  CAND=$(wait_for_uri "$ROOT/live-web.log" 120) || CAND=""
   if [ -n "$CAND" ]; then
     try_endpoint "endpoint 2" "$ROOT/live-web.log" "$WEB_PID" "$CAND" || URI=""
   else
     say "endpoint 2: no VM service URI appeared"
-    tail -30 "$ROOT/live-web.log" | sed 's/^/    /' | tee -a "$LOG"
+    tail -40 "$ROOT/live-web.log" | sed 's/^/    /' | tee -a "$LOG"
   fi
 fi
 
