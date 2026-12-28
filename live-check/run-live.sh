@@ -126,10 +126,12 @@ run "fp snap after run" $FP snap
 say "record a flow with --success"
 run "test init"   $FP test init "$APP" --patrol-source pub
 (cd "$APP" && flutter pub get > "$ROOT/live-pubget.log" 2>&1)
+# The app is on Done at this point, so the flow is: back to the form, submit.
+# (An earlier version tapped open_form here, which is not on that screen; fp
+# failed with 'Extension marionette.tap failed', correctly.)
 run "record start" $FP test record login --success "Welcome, Ahmed"
-run "back to home" $FP back
-run "record step 1" $FP tap --key open_form
-run "record step 2" $FP tap --key submit
+run "back to the form" $FP back
+run "record step: submit" $FP tap --key submit
 run "record stop" $FP test stop
 run "replay"      $FP test replay login --verbose
 run "state"       $FP state
