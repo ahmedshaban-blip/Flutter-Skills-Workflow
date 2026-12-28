@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Bring up a real Flutter endpoint and drive it with the fp from this branch.
+# Every command's raw output, its character count and its elapsed time are
+# printed and appended to live-check-output.log. A failure is the result:
+# nothing here hides one.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+APP="$ROOT/live-check/app"
+FP="python3 $ROOT/flutter-pilot/scripts/flutter_pilot.py"
+LOG="$ROOT/live-check-output.log"
+LAST_OUT=""
+LAST_RC=1
+: > "$LOG"
+
+say() { echo "=== $*" | tee -a "$LOG"; }
+
+run() {                       # run <label> <command...>
+  local label=$1; shift
+  local out rc start end chars
+  start=$(date +%s%3N)
+  out=$("$@" 2>&1); rc=$?
+  end=$(date +%s%3N)
+  chars=${#out}
+  {
+    echo "--- $label | exit $rc | ${chars} chars | $((end - start)) ms"
+    echo "    \$ $*"
+    printf '%s\n' "$out" | sed 's/^/    /'
+  } | tee -a "$LOG"
+  LAST_OUT="$out"; LAST_RC=$rc
+  return 0
+}
+
+wait_for_uri() {              # wait_for_uri <file> <tries>
+  local file=$1 tries=${2:-60} i uri=""
+  for i in $(seq 1 "$tries"); do
+    uri=$(grep -oE 'https?://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_=+-]+/?' "$file" 2>/dev/null | head -1)
+    [ -n "$uri" ] && { printf '%s' "$uri"; return 0; }
+    sleep 2
+  done
+  return 1
+}
+
+say "flutter: $(flutter --version 2>&1 | head -1)"
+say "marionette: $(command -v marionette || echo MISSING)"
+
+# ---------------------------------------------------------------- endpoint 1
+say "endpoint 1: flutter test --start-paused"
+(cd "$APP" && timeout 600 flutter test --start-paused test/live_test.dart \
+   > "$ROOT/live-test.log" 2>&1) &
+TEST_PID=$!
+URI=$(wait_for_uri "$ROOT/live-test.log" 60) || URI=""
+if [ -n "$URI" ]; then
+  say "endpoint 1 up: $URI"
+else
+  say "endpoint 1: no VM service URI appeared"
+  sed 's/^/    /' "$ROOT/live-test.log" | tail -40 | tee -a "$LOG"
+fi
+
+if [ -z "$URI" ]; then
+  kill "$TEST_PID" 2>/dev/null
+  # -------------------------------------------------------------- endpoint 2
+  say "endpoint 2: flutter run -d web-server"
+  (cd "$APP" && timeout 600 flutter run -d web-server --web-port 8080 \
+     > "$ROOT/live-web.log" 2>&1) &
+  WEB_PID=$!
+  URI=$(wait_for_uri "$ROOT/live-web.log" 90) || URI=""
+  if [ -n "$URI" ]; then
+    say "endpoint 2 up: $URI"
+  else
+    say "endpoint 2: no VM service URI appeared"
+    sed 's/^/    /' "$ROOT/live-web.log" | tail -40 | tee -a "$LOG"
+    say "web log head"
+    head -30 "$ROOT/live-web.log" | sed 's/^/    /' | tee -a "$LOG"
+  fi
+fi
+
+if [ -z "$URI" ]; then
+  say "RESULT: no endpoint. The raw logs above are the result."
+  exit 1
+fi
+
+# -------------------------------------------------------------- drive it
+say "driving $URI"
+run "fp use"        $FP use "$URI"
+run "fp snap"       $FP snap
+run "fp find"       $FP find "First row"
+run "tap by selector" $FP tap --key open_form
+run "type by selector" $FP type --key email_field "a@b.io"
+run "fp run two steps" $FP run "tap --key submit; key enter"
+run "fp snap after run" $FP snap
+
+say "record a flow with --success"
+run "test init"   $FP test init "$APP" --patrol-source pub
+(cd "$APP" && flutter pub get > "$ROOT/live-pubget.log" 2>&1)
+run "record start" $FP test record login --success "Welcome, Ahmed"
+run "back to home" $FP back
+run "record step 1" $FP tap --key open_form
+run "record step 2" $FP tap --key submit
+run "record stop" $FP test stop
+run "replay"      $FP test replay login --verbose
+run "state"       $FP state
+
+say "DONE"
