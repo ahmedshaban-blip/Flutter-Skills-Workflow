@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_TIMEOUT = int(os.environ.get("FP_TIMEOUT", "40"))
 MAX_TEXT = 60
 MAX_ERROR = 200
@@ -554,6 +554,13 @@ def build_rows(prev, elements):
     return rows
 
 
+def row_to_element(r):
+    """The element a stored row came from, for merging a scoped snap back in."""
+    return {"t": r.get("t") or "", "key": r.get("key"), "id": r.get("id"),
+            "text": r.get("text"), "b": r.get("b"), "p": r.get("p") or {},
+            "pair": r.get("pair")}
+
+
 def apply_snapshot(st, tkey, declared, elements):
     s = session(st, tkey, create=True)
     prev = s.get("els") or []
@@ -755,6 +762,16 @@ def explicit_selector(args):
     return out
 
 
+def selector_label(sel):
+    """A short name for a selector, for the ok line."""
+    for flag in ("--key", "--identifier", "--text", "--type"):
+        if flag in sel:
+            return sel[sel.index(flag) + 1]
+    if "--x" in sel:
+        return "x,y"
+    return "sel"
+
+
 def with_ancestors(args, out):
     for k in args.many("ancestor"):
         out += ["--ancestor-keys", k]
@@ -772,7 +789,7 @@ def plan_tap(args, s):
     sel = explicit_selector(args)
     if sel:
         row = ref_row(args.pos[0], s, "tap") if args.pos else None
-        quiet = "#%d" % row["ref"] if row else "sel"
+        quiet = "#%d" % row["ref"] if row else selector_label(sel)
         return [["tap"] + with_ancestors(args, sel)], quiet, "tap " + quiet, None
     if not args.pos:
         die("tap needs a ref from the last snap (fp snap) or a selector flag", 2)
@@ -781,7 +798,12 @@ def plan_tap(args, s):
     if sel is None:
         die("ref #%d has no key, identifier, text or bounds; run: fp snap" % row["ref"], 2)
     quiet = "#%d" % row["ref"]
-    return [["tap"] + with_ancestors(args, sel)], quiet, "tap " + quiet, None
+    # A point is not an identity: keep what the point hit, so replay can say
+    # the layout moved instead of tapping whatever is there now.
+    meta = None
+    if sel[0] == "--x":
+        meta = {"at": {"t": row["t"], "text": row_text(row) or None}}
+    return [["tap"] + with_ancestors(args, sel)], quiet, "tap " + quiet, meta
 
 
 def plan_type(args, s):
@@ -799,7 +821,7 @@ def plan_type(args, s):
         row = ref_row(ref, s, "type")
         step, quiet = typed_selector(row, s), "#%d" % row["ref"]
     elif sel:
-        step, quiet = sel, "sel"
+        step, quiet = sel, selector_label(sel)
     else:
         die("type needs a ref (fp type #4 \"text\"), --focused, or a selector flag", 2)
     steps = [["enter-text"] + with_ancestors(args, step + ["--input", text])]
@@ -892,7 +914,7 @@ PLANS = {
 SPECS = {
     "tap": dict(valued=("key", "id", "text", "type", "x", "y", "ancestor"),
                 boolean=("bounds", "verbose"), multi=("ancestor",)),
-    "type": dict(valued=("key", "id", "text", "input", "ancestor"),
+    "type": dict(valued=("key", "id", "text", "type", "input", "ancestor"),
                  boolean=("focused", "submit", "bounds", "verbose"),
                  multi=("ancestor",)),
     "swipe": dict(valued=("direction", "distance", "hold", "ancestor"),
@@ -960,6 +982,25 @@ def cmd_snap(st, args):
     kept = compact(elements)
     if not args.has("no-pair"):
         kept = pair_labels(kept)
+    scopes = args.many("scope")
+    if scopes:
+        # A scoped snap refreshes one subtree. The rows outside it are kept as
+        # they were, so refs taken before the scoped snap still resolve and the
+        # next action prints a delta instead of the whole screen again.
+        s = session(st, tkey, create=True)
+        prev = s.get("els") or []
+        scoped = {ident_base(e) for e in kept}
+        out_of_scope = [row_to_element(r) for r in prev
+                        if r["ident"].rsplit("|", 1)[0] not in scoped]
+        merged = out_of_scope + kept
+        rows, _, _, _ = apply_snapshot(st, tkey, declared, merged)
+        # apply_snapshot keeps the input order, so the scoped rows are the tail.
+        rows = rows[len(out_of_scope):]
+        if nf:
+            sys.stdout.write("! app not in front (%s)\n" % nf)
+        print_rows(rows, "%s scope=%s" % (snap_header(len(rows), declared),
+                                          ",".join(scopes)), args.has("bounds"))
+        return 0
     rows, _, _, _ = apply_snapshot(st, tkey, declared, kept)
     if nf:
         sys.stdout.write("! app not in front (%s)\n" % nf)
@@ -1053,7 +1094,13 @@ def parse_run(args):
 
 
 def cmd_run(st, args):
-    """Several actions, one command, one diff at the end."""
+    """Several actions, one command, one diff at the end.
+
+    Every step is verified the way replay verifies one: the screen is read
+    after it, so a step that fails, or that changes nothing, is named at the
+    step that did it instead of showing up as a confusing final diff. The
+    per-step reads cost latency, not output: only warnings are printed.
+    """
     if st.get("recording"):
         die("recording %r: use one action per command so each step keeps its own "
             "change; run: fp test stop" % st["recording"]["name"], 2)
@@ -1062,12 +1109,14 @@ def cmd_run(st, args):
     steps = parse_run(args)
     s = session(st, tkey, create=True)
     baseline = list(s.get("els") or [])
+    rows = baseline
     oks = []
+    warns = []
     err = None
     for idx, (name, a) in enumerate(steps, 1):
         if name == "snap":
             try:
-                refresh(st, tkey, targs, timeout)
+                rows, _, _, _, _ = refresh(st, tkey, targs, timeout)
             except Fail as f:
                 err = "%s (step %d: snap)" % (f.msg, idx)
                 break
@@ -1086,19 +1135,20 @@ def cmd_run(st, args):
         except Fail as f:
             err = "%s (step %d: %s)" % (f.msg, idx, name)
             break
-        oks.append(ok_line(a, quiet, full, message))
-    if oks:
+        oks.append("ok %d %s" % (idx, ok_line(a, quiet, full, message)[3:]))
         try:
-            rows, _, _, _, _ = refresh(st, tkey, targs, timeout)
+            new_rows, plus, minus, tilde, _ = refresh(st, tkey, targs, timeout)
         except Fail as f:
-            rows = None
-            if err is None:
-                err = f.msg
-        if rows is not None:
-            plus, minus, tilde = diff_against(baseline, rows)
-            for line in oks:
-                sys.stdout.write(line + "\n")
-            print_delta(rows, plus, minus, tilde, args.has("bounds"))
+            err = "%s (step %d: %s, reading the screen)" % (f.msg, idx, name)
+            break
+        if not (plus or minus or tilde) and not args.has("no-verify"):
+            warns.append("! step %d (%s) changed nothing" % (idx, name))
+        rows = new_rows
+    plus, minus, tilde = diff_against(baseline, rows)
+    for line in oks + warns:
+        sys.stdout.write(line + "\n")
+    if err is None or oks or warns:
+        print_delta(rows, plus, minus, tilde, args.has("bounds"))
     if err:
         raise Fail(err, 1)
     return 0
@@ -1959,7 +2009,7 @@ def cmd_test_init(st, args):
     widget = detect_app_widget(app) or stored.get("widget") or "MyApp"
     app_import = app_import_for(app, app_name, widget)
     device = args.get("device") or stored.get("device")
-    st["test"] = {
+    remembered = {
         "app": app,
         "app_package": app_name,
         "app_import": app_import,
@@ -1968,7 +2018,12 @@ def cmd_test_init(st, args):
         "patrol_source": source,
         "patrol_version": PATROL_VERSION,
     }
-    save_state(st)
+    st["test"] = remembered
+    if dry:
+        sys.stdout.write("state: would remember app=%s widget=%s source=%s (dry run, "
+                         "nothing written)\n" % (app, widget, source))
+    else:
+        save_state(st)
 
     if not android or not ios:
         miss = []
@@ -2008,7 +2063,7 @@ def cmd_test_record(st, args):
     if not start_expect:
         saved = st.get("target")
         tkey = _target_from_value(saved["value"])[1] if isinstance(saved, dict) and saved.get("value") else None
-        cached = ((st.get("sessions") or {}).get(tkey) or {}).get("rows") or []
+        cached = (session(st, tkey).get("els") or []) if tkey else []
         for r in cached:
             txt = row_text(r)
             if txt and not is_glyph(txt):
@@ -2026,6 +2081,10 @@ def cmd_test_record(st, args):
     sys.stdout.write("rec %s\n" % name)
     if args.has("one-off"):
         sys.stdout.write("mode: one-off, nothing will be generated\n")
+    if not args.get("success"):
+        sys.stdout.write("warn: no --success, so replay will have no end-state check; "
+                         "stop this and re-record with --success \"text that must be "
+                         "on screen at the end\"\n")
     return 0
 
 
@@ -2054,7 +2113,10 @@ def cmd_test_stop(st, args):
     path = save_flow(flow)
     del st["recording"]
     save_state(st)
-    sys.stdout.write("saved %s: %d steps -> %s\n" % (flow["name"], len(flow["steps"]), path))
+    sys.stdout.write("saved %s: %d steps\n" % (flow["name"], len(flow["steps"])))
+    if not flow.get("success"):
+        sys.stdout.write("warn: no success string in this flow, so replay proves the steps ran, "
+                         "not that the app ended right; re-record with --success \"text\"\n")
     sys.stdout.write("next: fp test replay %s   (or: fp test gen %s)\n" % (flow["name"], flow["name"]))
     return 0
 
@@ -2117,6 +2179,24 @@ def failing_assertion(out):
     return condense(" | ".join(picked)) if picked else "see the log (--verbose)"
 
 
+def _live_target(st):
+    """The saved app, when there is one to lose."""
+    saved = st.get("target")
+    if isinstance(saved, dict) and saved.get("value"):
+        return saved["value"]
+    return None
+
+
+def session_state(value, timeout=5):
+    """One line: does the session fp was using still answer?"""
+    targs, tkey = _target_from_value(value)
+    try:
+        fetch_listing(targs, timeout)
+    except Fail as f:
+        return "session: dead (%s); restart flutter run, then fp use the new URI\n" % f.msg
+    return "session: alive, fp use it again\n"
+
+
 def cmd_test_run(st, args):
     name = flow_name(args, "run")
     flow = load_flow(name)
@@ -2138,6 +2218,9 @@ def cmd_test_run(st, args):
     if os.name == "nt" and binary.lower().endswith((".bat", ".cmd")):
         argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c"] + argv
     timeout = max(60, int(args.get("timeout") or 1800))
+    live = _live_target(st)
+    if live:
+        sys.stdout.write("warn: patrol stops flutter run on this device; the session ends\n")
     started = time.time()
     try:
         p = subprocess.run(argv, cwd=app, stdout=subprocess.PIPE,
@@ -2148,6 +2231,8 @@ def cmd_test_run(st, args):
     took = int(time.time() - started)
     if args.has("verbose"):
         sys.stdout.write(out)
+    if live:
+        sys.stdout.write(session_state(live))
     if p.returncode == 0:
         sys.stdout.write("pass %s (%ds)\n" % (name, took))
         return 0
@@ -2221,8 +2306,75 @@ def replay_argv(step):
     return None
 
 
+def row_visible(r):
+    return str((r.get("p") or {}).get("visible", "")).lower() != "false"
+
+
+def screen_check(rows, expected, count=None):
+    """(ok, why) for "the words are really on screen".
+
+    Text that only exists on a hidden element does not count: it is in the
+    listing, but nobody can see it. When the recording counted the words, the
+    count has to match, so a label that is now duplicated is not a pass.
+    """
+    hits = [r for r in rows if expected in (row_text(r) or "")]
+    shown = [r for r in hits if row_visible(r)]
+    if not shown:
+        return False, ("only on a hidden element" if hits else "not on screen")
+    if count and len(shown) != int(count):
+        return False, "seen %d times, expected %d" % (len(shown), int(count))
+    return True, ""
+
+
+def element_at(rows, x, y):
+    """The smallest row whose box holds the point, or None."""
+    best = None
+    for r in rows:
+        b = bounds_sig(r.get("b"))
+        if not b:
+            continue
+        bx, by, bw, bh = b
+        if bx <= x <= bx + bw and by <= y <= by + bh:
+            if best is None or bw * bh < best[0]:
+                best = (bw * bh, r)
+    return best[1] if best else None
+
+
+def brief(t, text):
+    return ('%s "%s"' % (t or "?", shorten(text))) if text else (t or "?")
+
+
+def coord_mismatch(rows, step):
+    """Why a recorded point no longer hits the element it was recorded on."""
+    at = step.get("at")
+    sel = step.get("selector") or {}
+    if not at or sel.get("x") is None or sel.get("y") is None:
+        return None
+    x, y = float(sel["x"]), float(sel["y"])
+    r = element_at(rows, x, y)
+    if r is None:
+        return "the point %s,%s holds nothing now" % (fmt_num(x), fmt_num(y))
+    if r.get("t") != at.get("t") or (row_text(r) or "") != (at.get("text") or ""):
+        return ("the point %s,%s now holds %s, not %s"
+                % (fmt_num(x), fmt_num(y), brief(r.get("t"), row_text(r)),
+                   brief(at.get("t"), at.get("text"))))
+    return None
+
+
+def retry_expect(st, tkey, targs, timeout, expected, count=None, tries=3, delay=0.4):
+    """Re-read the screen a few times: a slow screen is not a failure."""
+    rows, why = [], ""
+    for _ in range(tries):
+        time.sleep(delay)
+        rows, _, _, _, _ = refresh(st, tkey, targs, timeout)
+        ok, why = screen_check(rows, expected, count)
+        if ok:
+            return True, "", rows
+    return False, why, rows
+
+
 def _screen_has_text(rows, expected):
-    return any(expected in (row_text(r) or "") for r in rows)
+    return screen_check(rows, expected)[0]
 
 
 def cmd_test_replay(st, args):
@@ -2239,9 +2391,11 @@ def cmd_test_replay(st, args):
     started = time.time()
     rows, _, _, _, _ = refresh(st, tkey, targs, timeout)
     start_expect = flow.get("start_expect")
-    if start_expect and not args.has("no-start-check") and not _screen_has_text(rows, start_expect):
-        die("not on start screen (expected %r); navigate there first or pass --no-start-check"
-            % start_expect, 1)
+    if start_expect and not args.has("no-start-check"):
+        ok, why = screen_check(rows, start_expect)
+        if not ok:
+            die("not on start screen (expected %r: %s); navigate there first or pass "
+                "--no-start-check" % (start_expect, why), 1)
     for idx, step in enumerate(steps, 1):
         cmds = replay_argv(step)
         action = step.get("action") or "?"
@@ -2249,6 +2403,12 @@ def cmd_test_replay(st, args):
             took = int(time.time() - started)
             sys.stdout.write("fail %s (%ds): step %d (%s): cannot replay selector\n"
                              % (name, took, idx, action))
+            return 1
+        wrong = None if args.has("no-coord-check") else coord_mismatch(rows, step)
+        if wrong:
+            took = int(time.time() - started)
+            sys.stdout.write("fail %s (%ds): step %d (%s): %s; re-record it\n"
+                             % (name, took, idx, action, wrong))
             return 1
         try:
             msg = execute(cmds, targs, timeout)
@@ -2267,18 +2427,28 @@ def cmd_test_replay(st, args):
                              % (name, took, idx, f.msg))
             return 1
         expected = step.get("expect")
-        if expected and not _screen_has_text(rows, expected):
-            took = int(time.time() - started)
-            sys.stdout.write("fail %s (%ds): step %d (%s): expected %r\n"
-                             % (name, took, idx, action, expected))
-            return 1
+        if expected:
+            ok, why = screen_check(rows, expected, step.get("expect_count"))
+            if not ok:
+                ok, why, rows = retry_expect(st, tkey, targs, timeout, expected,
+                                             step.get("expect_count"))
+            if not ok:
+                took = int(time.time() - started)
+                sys.stdout.write("fail %s (%ds): step %d (%s): expected %r (%s)\n"
+                                 % (name, took, idx, action, expected, why))
+                return 1
     success = flow.get("success")
-    if success and not _screen_has_text(rows, success):
-        took = int(time.time() - started)
-        sys.stdout.write("fail %s (%ds): expected %r\n" % (name, took, success))
-        return 1
+    if success:
+        ok, why = screen_check(rows, success)
+        if not ok:
+            ok, why, rows = retry_expect(st, tkey, targs, timeout, success)
+        if not ok:
+            took = int(time.time() - started)
+            sys.stdout.write("fail %s (%ds): expected %r (%s)\n" % (name, took, success, why))
+            return 1
     took = int(time.time() - started)
-    sys.stdout.write("pass %s (%ds, %d steps)\n" % (name, took, len(steps)))
+    tail = "" if success else ", no end-state check"
+    sys.stdout.write("pass %s (%ds, %d steps%s)\n" % (name, took, len(steps), tail))
     return 0
 
 
@@ -2294,10 +2464,11 @@ def cmd_test_list(st, args):
         flow = load_flow(name) or {}
         app = flow.get("app") or ""
         generated = os.path.isfile(os.path.join(app, "patrol_test", name + "_test.dart"))
-        sys.stdout.write("%-20s %2d steps  %s  %s\n"
+        sys.stdout.write("%-20s %2d steps  %s  %s%s\n"
                          % (name, len(flow.get("steps") or []),
                             flow.get("created", "")[:10],
-                            "generated" if generated else "not generated"))
+                            "generated" if generated else "not generated",
+                            "" if flow.get("success") else "  no-success"))
     return 0
 
 
@@ -2324,7 +2495,8 @@ def dispatch_test(st, argv):
         return cmd_test_stop(st, Args(rest))
     if sub == "replay":
         return cmd_test_replay(st, Args(rest, valued=("uri", "i", "timeout"),
-                                        boolean=("no-start-check", "verbose")))
+                                        boolean=("no-start-check", "no-coord-check",
+                                                 "verbose")))
     if sub == "gen":
         return cmd_test_gen(st, Args(rest, valued=("widget",), boolean=("force",)))
     if sub == "run":

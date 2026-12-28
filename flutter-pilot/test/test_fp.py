@@ -294,9 +294,9 @@ class TestDelta(unittest.TestCase):
         r = Run()
         rc, out, err = r.call("tap", "--key", "ds_secondary_button")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.splitlines()[0], "ok sel")
+        self.assertEqual(out.splitlines()[0], "ok ds_secondary_button")
         rc, out, err = r.call("tap", "--text", "Save")
-        self.assertEqual(out.splitlines()[0], "ok sel")
+        self.assertEqual(out.splitlines()[0], "ok Save")
         log = "\n".join(r.log())
         self.assertIn("tap --key ds_secondary_button", log)
         self.assertIn("tap --text Save", log)
@@ -309,19 +309,20 @@ class TestRun(unittest.TestCase):
         rc, out, err = r.call("run", "tap #3; type #1 hi", screen=AFTER)
         self.assertEqual(rc, 0, err)
         lines = out.strip().splitlines()
-        self.assertEqual(lines[0], "ok #3")
-        self.assertEqual(lines[1], "ok #1")
+        self.assertEqual(lines[0], "ok 1 #3")
+        self.assertEqual(lines[1], "ok 2 #1")
         self.assertEqual(len([l for l in lines if l.startswith(("- ", "+ ", "~ "))]), 3)
         self.assertNotIn("snap ", out)
         log = "\n".join(r.log())
-        self.assertEqual(log.count("get-interactive-elements"), 2)  # snap + one at the end
+        # snap + one screen read per step, so a bad step is caught where it broke
+        self.assertEqual(log.count("get-interactive-elements"), 3)
 
     def test_steps_as_separate_arguments(self):
         r = Run()
         r.call("snap")
         rc, out, err = r.call("run", "tap #3", "back")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.strip().splitlines()[:2], ["ok #3", "ok back"])
+        self.assertEqual(out.strip().splitlines()[:2], ["ok 1 #3", "ok 2 back"])
 
     def test_unknown_step(self):
         r = Run()
@@ -342,7 +343,9 @@ class TestRun(unittest.TestCase):
         r.call("snap")
         rc, out, err = r.call("run", "tap #3; snap; tap #1", screen=AFTER)
         self.assertEqual(rc, 0, err)
-        self.assertIn("ok #1", out)
+        self.assertIn("ok 3 #1", out)
+        # the fixture never changes under a static screen, so step 3 is flagged
+        self.assertIn("! step 3 (tap) changed nothing", out)
 
 
 class TestSetupApp(unittest.TestCase):
@@ -856,7 +859,9 @@ class TestPatrol(unittest.TestCase):
         self.call("test", "gen", "login")
         rc, out, err = self.call("test", "run", "login")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.strip(), "pass login (0s)")
+        self.assertEqual(out.strip().splitlines()[-1], "pass login (0s)")
+        self.assertIn("warn: patrol", out)
+        self.assertIn("session:", out)
         log = read(self.env["FAKE_PATROL_LOG"])
         self.assertIn("test --target patrol_test/login_test.dart", log)
 
@@ -869,7 +874,9 @@ class TestPatrol(unittest.TestCase):
         self.assertIn("fail login", out)
         self.assertIn("Expected: exactly one matching candidate", out)
         self.assertIn('Found 0 widgets with text "Welcome"', out)
-        self.assertLessEqual(len(out.strip().splitlines()), 1)
+        verdict = [l for l in out.strip().splitlines() if l.startswith(("pass ", "fail "))]
+        self.assertEqual(len(verdict), 1)
+        self.assertLessEqual(len(verdict[0]), 200)
 
     def test_run_verbose_prints_the_log(self):
         self.init()
@@ -1101,6 +1108,114 @@ class TestReplay(unittest.TestCase):
             self.assertIn("patrol_test/", read(gi))
 
             self.assertEqual(fp.ensure_gitignored(tmp, "patrol_test/", dry=False), ("ok", False))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestAccuracyChecks(unittest.TestCase):
+    """The checks that decide whether a run is allowed to call itself a pass."""
+
+    def row(self, text, **props):
+        r = {"t": "Text", "text": text, "pair": None, "b": None, "p": props}
+        return r
+
+    def test_hidden_text_is_not_a_pass(self):
+        rows = [self.row("Welcome", visible="false")]
+        self.assertEqual(fp.screen_check(rows, "Welcome"),
+                         (False, "only on a hidden element"))
+        self.assertTrue(fp.screen_check([self.row("Welcome")], "Welcome")[0])
+
+    def test_duplicate_text_is_not_a_pass(self):
+        rows = [self.row("Welcome"), self.row("Welcome")]
+        ok, why = fp.screen_check(rows, "Welcome", 1)
+        self.assertFalse(ok)
+        self.assertIn("seen 2 times", why)
+        self.assertTrue(fp.screen_check(rows, "Welcome", 2)[0])
+
+    def test_disabled_text_still_counts(self):
+        # a label inside a disabled control is still readable on screen
+        self.assertTrue(fp.screen_check([self.row("Save", enabled="false")], "Save")[0])
+
+    def test_a_stale_point_is_named(self):
+        rows = [{"t": "DsTile", "text": "Info", "pair": None, "p": {},
+                 "b": {"x": 16, "y": 300, "width": 100, "height": 20}}]
+        step = {"action": "tap", "selector": {"x": 66, "y": 310},
+                "at": {"t": "Text", "text": "Info"}}
+        why = fp.coord_mismatch(rows, step)
+        self.assertIn("now holds DsTile", why)
+        step["at"] = {"t": "DsTile", "text": "Info"}
+        self.assertIsNone(fp.coord_mismatch(rows, step))
+
+    def test_a_point_with_nothing_under_it_is_named(self):
+        step = {"action": "tap", "selector": {"x": 5, "y": 5}, "at": {"t": "Text", "text": "x"}}
+        self.assertIn("holds nothing", fp.coord_mismatch([], step))
+
+    def test_scoped_snap_keeps_out_of_scope_refs(self):
+        import contextlib
+        import io
+        tmp = tempfile.mkdtemp(prefix="fp-scope-")
+        orig_state, orig_fetch = os.environ.get("FP_STATE"), fp.fetch_listing
+        os.environ["FP_STATE"] = os.path.join(tmp, "state.json")
+        try:
+            full = fp.parse_listing(read(SCREEN))
+            subset = [e for e in full if e.get("key") == "ds_primary_button"]
+            st = {"target": {"value": "http://127.0.0.1:8181/"}, "targets": {}}
+            quiet = io.StringIO()
+            fp.fetch_listing = lambda *a, **k: (len(full), full, None)
+            with contextlib.redirect_stdout(quiet):
+                fp.cmd_snap(st, fp.Args([]))
+            key = "uri:http://127.0.0.1:8181/"
+            before = len(fp.session(st, key)["els"])
+            fp.fetch_listing = lambda *a, **k: (len(full), subset, None)
+            quiet = io.StringIO()
+            with contextlib.redirect_stdout(quiet):
+                fp.cmd_snap(st, fp.Args(["--scope", "ds_primary_button"], valued=("scope",),
+                                        boolean=("bounds", "raw", "no-pair"),
+                                        multi=("scope",)))
+            after = len(fp.session(st, key)["els"])
+            self.assertEqual(before, after)          # nothing outside the scope was lost
+            # the header and the one scoped row print; the other rows stay stored
+            self.assertEqual(quiet.getvalue().count("\n"), 2)
+            self.assertIn("scope=ds_primary_button", quiet.getvalue())
+        finally:
+            fp.fetch_listing = orig_fetch
+            if orig_state is None:
+                os.environ.pop("FP_STATE", None)
+            else:
+                os.environ["FP_STATE"] = orig_state
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestWarnings(unittest.TestCase):
+    def test_record_warns_without_success(self):
+        r = Run()
+        rc, out, err = r.call("test", "record", "login", "--patrol-source", "pub")
+        # no test init yet: the command fails, which is its own message
+        self.assertEqual(rc, 2)
+
+    def test_record_warns_when_success_is_missing(self):
+        t = TestPatrol("test_run_reports_pass")
+        t.setUp()
+        try:
+            t.init()
+            rc, out, err = t.call("test", "record", "login")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("warn: no --success", out)
+        finally:
+            t.tearDown()
+
+    def test_install_project_links_fp(self):
+        tmp = tempfile.mkdtemp(prefix="fp-inst-")
+        try:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = dict(os.environ)
+            env.update({"HOME": home, "FP_BIN": os.path.join(tmp, "bin"),
+                        "PATH": os.environ.get("PATH", "")})
+            p = subprocess.run(["sh", os.path.join(ROOT, "fp-install.sh"), "--project", tmp],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue(os.path.islink(os.path.join(tmp, "bin", "fp")))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

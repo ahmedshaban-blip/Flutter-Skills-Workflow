@@ -90,7 +90,9 @@ while [ $# -gt 0 ]; do
     --claude)      copy_skill "$HOME/.claude/skills"
                    link_fp "$HOME/.claude/skills/$NAME" ;;
     --project)     [ $# -ge 2 ] || { say "--project needs a directory"; exit 2; }
-                   copy_skill "$2/.agents/skills"; shift ;;
+                   copy_skill "$2/.agents/skills"
+                   link_fp "$2/.agents/skills/$NAME"
+                   shift ;;
     --check)       check ;;
     -h|--help)     sed -n '2,12p' "$0" ;;
     *)             say "unknown option: $1"; exit 2 ;;
