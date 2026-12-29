@@ -31,7 +31,9 @@ cd fixture && flutter pub get && flutter test --update-goldens
 `fixture/` is a screen with deliberately exact values - 16px page padding, 12px
 gaps, a 12px radius, a 1px border, 20/16/13 type - so a measured spec can be
 checked against the truth rather than against an impression. That is the
-accuracy test for this skill; run it after changing anything in the probe.
+accuracy test for this skill, and CI runs it on every change to `probe/`
+(`.github/workflows/uispec-probe.yml`): it compiles the probe, measures the
+fixture, compares the golden, and asserts the spec's numbers.
 
 ## What it needs
 

@@ -53,6 +53,11 @@ def collapse(raws):
     keep = {}
     for key, raw in by_id.items():
         keep[key] = not _is_wrapper(raw, raw["kind"])
+    # The root is never a wrapper: everything below it needs something to
+    # hang from, and a spec with two roots is not a screen.
+    for key, raw in by_id.items():
+        if raw.get("parent") is None:
+            keep[key] = True
     # A wrapper's padding belongs to the nearest kept descendant; if there is
     # none, the wrapper stays so the padding is not lost.
     for key in list(by_id):
@@ -84,7 +89,60 @@ def collapse(raws):
         while parent is not None and not keep.get(parent):
             parent = parent_of.get(parent)
         raw["parent"] = parent
+    _merge_identical(resolved, parent_of)
     return list(resolved.values())
+
+
+VISUAL_MERGE = ("fill", "st", "sw", "rad", "sh", "op")
+
+
+def _merge_identical(resolved, parent_of):
+    """Drop a box that paints exactly the area of its only child.
+
+    A Container builds a DecoratedBox with the same decoration, a Divider
+    builds four boxes of the same 1px rect. Each owns a different render
+    object, so the dump reports all of them; on screen they are one thing.
+    The child's paint is merged into the parent before it goes, so nothing is
+    lost, and text or an interactive element is never collapsed away.
+    """
+    children = {}
+    for key, raw in resolved.items():
+        children.setdefault(raw.get("parent"), []).append(key)
+    dropped = set()
+    for key, raw in list(resolved.items()):
+        kids = [kid for kid in children.get(key, []) if kid not in dropped]
+        if len(kids) != 1:
+            continue
+        child = resolved[kids[0]]
+        if child.get("text") or child.get("interactive"):
+            continue
+        if _rect(child) != _rect(raw):
+            continue
+        for prop in VISUAL_MERGE:
+            if raw.get(prop) is None and child.get(prop) is not None:
+                raw[prop] = child[prop]
+        dropped.add(kids[0])
+    # A box that paints nothing, says nothing, and fills exactly the same
+    # rectangle as its parent is the scaffold the app was built in, not the
+    # screen. Drop it and let its children hang from the parent.
+    for key, raw in list(resolved.items()):
+        parent = raw.get("parent")
+        if parent is None or parent not in resolved:
+            continue
+        if raw.get("text") or raw.get("interactive"):
+            continue
+        if any(raw.get(prop) for prop in VISUAL_MERGE):
+            continue
+        if _rect(raw) != _rect(resolved[parent]):
+            continue
+        dropped.add(key)
+    for key in dropped:
+        resolved.pop(key, None)
+    for key, raw in resolved.items():
+        parent = raw.get("parent")
+        while parent is not None and parent in dropped:
+            parent = parent_of.get(parent)
+        raw["parent"] = parent
 
 
 def _nearest_kept(key, children, keep):
@@ -142,6 +200,9 @@ def to_spec(raws, viewport, screen=None, source="tree", meta=None):
             node["fl"] = flags
         node["m"] = source
         nodes.append(node)
+    for node in nodes:
+        if node.get("p") is None:
+            node["k"] = "screen"
     for index, node in enumerate(nodes):
         node["z"] = node.get("z", index)
     _derive_geometry(nodes)

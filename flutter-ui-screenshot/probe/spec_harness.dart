@@ -53,10 +53,11 @@ Future<Map<String, Object?>> captureSpec(
   final file = File('$outDir/$screen.$state.json');
   file.writeAsStringSync(const JsonEncoder.withIndent(' ').convert(spec));
   if (golden) {
-    await expectLater(
-      find.byType(MaterialApp),
-      matchesGoldenFile('$outDir/$screen.$state.png'),
-    );
+    // Flutter resolves a relative golden path against the test file, not the
+    // directory you ran from, so the PNG would land somewhere else than the
+    // JSON. An absolute URI puts both in the same place.
+    final png = File('$outDir/$screen.$state.png').absolute.uri;
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile(png));
   }
   return spec;
 }

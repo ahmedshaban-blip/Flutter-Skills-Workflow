@@ -1,5 +1,6 @@
 // Measures the known screen and writes uispec-out/fixture.default.json.
 // Run: flutter test --update-goldens   (from probe/fixture)
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uispec_fixture/main.dart';
 

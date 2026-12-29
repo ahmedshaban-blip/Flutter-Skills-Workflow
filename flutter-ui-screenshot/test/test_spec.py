@@ -213,6 +213,59 @@ class TreeFixtureTests(unittest.TestCase):
                          ("Roboto", 20, 700, 28))
 
 
+class ProbeOutputTests(unittest.TestCase):
+    """The dump the Dart probe actually produced for the known screen.
+
+    test/fixtures/probe-output.json is that dump, copied from
+    probe/fixture/uispec-out/ after `flutter test --update-goldens`. These
+    assertions are what the probe is expected to measure.
+    """
+
+    def load(self):
+        path = os.path.join(FIXTURES, "probe-output.json")
+        if not os.path.exists(path):
+            self.skipTest("probe output missing")
+        with open(path, encoding="utf-8") as handle:
+            return spec_model.normalise(spec_elements.from_raw(json.load(handle)))
+
+    def node(self, spec, **match):
+        for node in spec["n"]:
+            if all(node.get(key) == value for key, value in match.items()):
+                return node
+        self.fail("no node matching %r" % (match,))
+
+    def test_one_screen_and_eleven_nodes(self):
+        spec = self.load()
+        self.assertEqual(spec["n"][0]["k"], "screen")
+        self.assertEqual(sum(1 for n in spec["n"] if n.get("p") is None), 1)
+        self.assertEqual(len(spec["n"]), 11)
+        self.assertEqual(spec["vp"], {"w": 390.0, "h": 844.0, "dpr": 3.0})
+
+    def test_card_geometry_and_paint(self):
+        card = self.node(self.load(), fill="#1E2026")
+        self.assertEqual(card["r"], [16, 56, 358, 58])
+        self.assertEqual(card["rad"], 12)
+        self.assertEqual(card["st"], "#2A2D34")
+        self.assertEqual(card["sw"], 1)
+        self.assertEqual(card["pad"], [16, 16, 16, 16])
+
+    def test_type_is_resolved_not_just_declared(self):
+        spec = self.load()
+        heading = self.node(spec, t="Order summary")
+        self.assertEqual((heading["f"], heading["s"], heading["w"], heading["lh"]),
+                         ("Roboto", 20, 700, 28))
+        note = self.node(spec, t="Shipping is calculated at checkout.")
+        self.assertEqual((note["s"], note["lh"]), (13, 18.2))
+
+    def test_button_and_divider(self):
+        spec = self.load()
+        button = self.node(spec, fill="#14B8A6")
+        self.assertEqual(button["r"], [16, 187, 358, 48])
+        self.assertEqual(button["rad"], 24)
+        divider = self.node(spec, k="divider")
+        self.assertEqual(divider["r"], [16, 174, 358, 1])
+
+
 class CacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

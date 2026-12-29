@@ -37,7 +37,6 @@ bool specIsInteractive(Widget widget) {
   return widget is ButtonStyleButton ||
       widget is IconButton ||
       widget is FloatingActionButton ||
-      widget is CupertinoButton ||
       widget is InkWell ||
       widget is GestureDetector ||
       widget is ListTile ||

@@ -11,11 +11,14 @@ import 'package:flutter/rendering.dart';
 TextStyle? specTextStyleOf(Element element) {
   final widget = element.widget;
   if (widget is Text) {
-    return widget.style ?? DefaultTextStyle.of(element).style;
+    // A Text's own style is merged onto the inherited one, exactly as the
+    // framework does when it paints: without the merge, a Text that sets only
+    // a size loses the family and weight it inherits.
+    return DefaultTextStyle.of(element).style.merge(widget.style);
   }
   if (widget is RichText) return widget.text.style;
   if (widget is SelectableText) {
-    return widget.style ?? DefaultTextStyle.of(element).style;
+    return DefaultTextStyle.of(element).style.merge(widget.style);
   }
   return null;
 }
@@ -30,7 +33,7 @@ String? specTextOf(Element element) {
   }
   if (widget is EditableText) {
     final text = widget.controller.text;
-    return text.isEmpty ? widget.placeholder ?? '' : text;
+    return text.isEmpty ? null : text;
   }
   return null;
 }

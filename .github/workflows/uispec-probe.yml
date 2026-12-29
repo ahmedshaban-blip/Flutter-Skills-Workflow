@@ -1,0 +1,57 @@
+name: uispec-probe
+
+# Compiles and runs the measuring probe against the known screen, so the Dart
+# side is verified on every change and not only on a machine with a device.
+# The Python suite covers the pipeline; this covers the extraction.
+
+on:
+  push:
+    paths:
+      - "flutter-ui-screenshot/probe/**"
+      - ".github/workflows/uispec-probe.yml"
+  pull_request:
+    paths:
+      - "flutter-ui-screenshot/probe/**"
+  workflow_dispatch:
+
+jobs:
+  probe:
+    name: the probe measures the known screen
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.27.1"
+          channel: stable
+          cache: true
+      - name: Measure
+        working-directory: flutter-ui-screenshot/probe/fixture
+        run: |
+          flutter pub get
+          flutter test --update-goldens
+      - name: The golden compares against the one just written
+        working-directory: flutter-ui-screenshot/probe/fixture
+        run: flutter test
+      - name: The spec it produced is the known screen
+        working-directory: flutter-ui-screenshot
+        run: |
+          python3 scripts/fspec.py measure \
+            --in probe/fixture/uispec-out/fixture.default.json \
+            --from tree --screen fixture --out /tmp/fixture.spec.json
+          python3 - <<'PY'
+          import json
+          spec = json.load(open('/tmp/fixture.spec.json'))
+          nodes = spec['n']
+          assert spec['vp'] == {'w': 390.0, 'h': 844.0, 'dpr': 3.0}, spec['vp']
+          assert nodes[0]['k'] == 'screen'
+          card = [n for n in nodes if n.get('fill') == '#1E2026'][0]
+          assert card['r'] == [16, 56, 358, 58], card['r']
+          assert card['pad'] == [16, 16, 16, 16], card.get('pad')
+          assert card['rad'] == 12, card.get('rad')
+          head = [n for n in nodes if n.get('t') == 'Order summary'][0]
+          assert (head['s'], head['w'], head['lh']) == (20, 700, 28), head
+          button = [n for n in nodes if n.get('fill') == '#14B8A6'][0]
+          assert button['r'] == [16, 187, 358, 48], button['r']
+          print('%d nodes, all known values match' % len(nodes))
+          PY
